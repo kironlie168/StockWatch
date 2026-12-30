@@ -3,7 +3,6 @@
 /*
 !/.gitignore
 !/.gitattributes
-!/README.md
 !/使用说明.md
 !/requirements.txt
 !/setup.cmd
