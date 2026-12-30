@@ -42,7 +42,7 @@ import preferences
 import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
 QFrame#panel, QWidget#sheet {background:white;border:1px solid #dae4ed;border-radius:10px}
@@ -591,13 +591,18 @@ class Window(QMainWindow):
             self.db.export(self.j, fn)
             self.status.setText("已导出 " + fn)
 
-    def reload(self):
+    def reload(self, job_id=None):
         self.jobs.blockSignals(True)
         self.jobs.clear()
         for j, ts, name in self.db.jobs():
             self.jobs.addItem(f"#{j}   {ts}   {name}", j)
+        # A QComboBox with a placeholder stays at -1 after adding items.
+        index = self.jobs.findData(job_id) if job_id is not None else 0
+        self.jobs.setCurrentIndex(index if self.jobs.count() else -1)
         self.jobs.blockSignals(False)
         self.load_job()
+        if job_id is not None and self.j != job_id:
+            raise ValueError("未加载新建批次，请重新打开工作台后再试")
 
     def load_job(self):
         self.j = self.jobs.currentData()
@@ -776,13 +781,13 @@ class Window(QMainWindow):
                 )
                 == QMessageBox.Yes
             ):
-                live.create(self.db, shop, cfg, limit)
+                job_id = live.create(self.db, shop, cfg, limit)
                 try:
                     self.cfg.update(channels=cfg["slots"], speed=cfg["rpm"], limit=limit, shop=shop)
                     preferences.save_settings(self.settings, self.cfg)
                 except OSError:
                     self.logbox.appendPlainText("本次档位生效，但未能保存到下次启动")
-                self.reload()
+                self.reload(job_id)
                 self.start()
             return
         if self.mode.currentIndex() == 0:
@@ -831,8 +836,8 @@ class Window(QMainWindow):
             )
             == QMessageBox.Yes
         ):
-            self.db.create(name, cfg, items)
-            self.reload()
+            job_id = self.db.create(name, cfg, items)
+            self.reload(job_id)
             self.start()
         else:
             self.status.setText("已取消 · 未启动盘点")
@@ -858,6 +863,9 @@ class Window(QMainWindow):
             self.start()
 
     def start(self):
+        if self.j is None or self.jobs.currentData() != self.j:
+            self.status.setText("未选中有效批次，未启动盘点。请重新选择批次。")
+            return
         self.cooldown = None
         self.ctl = runner.Control()
         self.ctl.interactive = True
@@ -1074,6 +1082,10 @@ def main():
             ZoneInfo("Europe/Paris")
             asyncio.run(check_driver("--check-chrome" in sys.argv))
             win = Window(store.History(":memory:"))
+            test_id = live.create(win.db, "CD1", dict(win.cfg, slots=2, rpm=15))
+            win.reload(test_id)
+            if win.j != test_id or not win.parameters.get("live"):
+                raise RuntimeError("正式批次加载失败")
             for index in (0, 1, 2):
                 win.mode.setCurrentIndex(index)
                 win.tick()

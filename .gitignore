@@ -27,3 +27,4 @@
 !/StockWatchLan.cjs
 !/pairing.py
 !/test_pairing.py
+!/test_batch_selection.py

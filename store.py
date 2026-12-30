@@ -226,9 +226,10 @@ class History:
         ).fetchall()
 
     def config(self, j):
-        return json.loads(
-            self.conn.execute("SELECT cfg FROM job WHERE id=?", (j,)).fetchone()[0]
-        )
+        row = self.conn.execute("SELECT cfg FROM job WHERE id=?", (j,)).fetchone()
+        if row is None:
+            raise ValueError("未找到盘点批次，请重新选择批次")
+        return json.loads(row[0])
 
     def rows(self, j):
         return [
