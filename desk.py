@@ -42,7 +42,7 @@ import preferences
 import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
 QFrame#panel, QWidget#sheet {background:white;border:1px solid #dae4ed;border-radius:10px}
@@ -549,6 +549,7 @@ class Window(QMainWindow):
                 "先检查配对。正式盘点与影刀共用队列，回传可能触发调价、补货、清零或下架。",
             ][i])
         self.badge.setText("正式队列 · 回传 CD" if i == 2 else "本地测试 · 不回传")
+        self.startbtn.setToolTip("Chrome 断开后最多自动恢复 3 次。如需结束盘点，请点「停止」。" if i == 2 else "")
         if i == 2:
             self.startbtn.setText("启动正式盘点")
             self.sync_rate()

@@ -32,9 +32,11 @@ class Pace:
     def notify(self):
         self.changed.set()
 
-    async def enter(self, ctl, ready=None):
+    async def enter(self, ctl, ready=None, cancelled=None):
         async with self.lock:
             while not ctl.stop.is_set():
+                if cancelled is not None and cancelled():
+                    return False
                 delay = self.next - time.monotonic()
                 if not ctl.pause.is_set() and delay <= 0:
                     if ready is not None and not ready():

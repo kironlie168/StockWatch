@@ -1,5 +1,5 @@
 import unittest, asyncio, time
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock, MagicMock
 import live, runner, store, lab
 from test_desk import Ctx, cfg, fake
 
@@ -27,6 +27,16 @@ class Fake:
             )
         self.receipts.append(body)
         return {"state": "pending" if body["result"] == "error" else "done"}
+
+
+class BrowserCtx(Ctx):
+    def __init__(self, connected=True):
+        super().__init__()
+        self.browser = self
+        self.connected = connected
+
+    def is_connected(self):
+        return self.connected
 
 
 class RateTests(unittest.TestCase):
@@ -127,6 +137,139 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         self.db.conn.close()
+
+    async def recovery(self, ctx, restart, read=None, limit=2, emit=lambda *args: None):
+        j = live.create(self.db, "CD1", dict(cfg, slots=3, rpm=22), limit)
+        with (patch.object(runner, "Pace", return_value=self.pace),
+              patch.object(live, "RESTART_DELAYS", (0, 0, 0)),
+              patch.object(live, "BACKOFF", (0, 0, 0, 0))):
+            return await asyncio.wait_for(live.pump(
+                self.db, j, self.ctl, emit, ctx, self.c, read, restart=restart), 12)
+
+    async def test_restart_after_report_keeps_budget(self):
+        ctx = BrowserCtx()
+        calls = []
+        async def read(page, a, *args):
+            ctx.connected = False
+            return dict(fake(a), shipper="Amazon")
+        async def restart():
+            calls.append(len(self.c.receipts))
+            return BrowserCtx()
+        msg = await self.recovery(ctx, restart, read)
+        self.assertEqual(calls, [1])
+        self.assertIn("有效回传 2 件", msg)
+        self.assertEqual([x["id"] for x in self.c.receipts], [1, 2])
+
+    async def test_execute_rechecks_pairing_and_postal_before_claim(self):
+        first, second = MagicMock(), MagicMock()
+        for ctx in (first, second):
+            ctx.pages = [AsyncMock()]
+            ctx.close = AsyncMock()
+        first.browser.is_connected.return_value = False
+        second.browser.is_connected.return_value = True
+        self.c.probe = MagicMock(side_effect=[{}, OSError("offline"), {}])
+        self.c.call = MagicMock(return_value={"task": None})
+        j = live.create(self.db, "CD1", dict(cfg, slots=3, rpm=22), 3)
+        with (patch.object(live, "Client", return_value=self.c),
+              patch.object(live, "RESTART_DELAYS", (0, 0, 0)),
+              patch.object(lab, "async_playwright", return_value=MagicMock()),
+              patch.object(lab, "seller_status", return_value="test"),
+              patch.object(lab, "launch", side_effect=[first, second]) as launch,
+              patch.object(lab, "locate", new=AsyncMock()) as locate,
+              patch.object(store, "History", return_value=self.db),
+              patch.dict(live.os.environ)):
+            msg = await live.execute(j, self.ctl, lambda *args: None)
+        self.assertIn("本轮结束", msg)
+        self.assertEqual(self.c.probe.call_count, 3)
+        self.assertEqual(launch.await_count, 2)
+        self.assertEqual(locate.await_count, 2)
+        self.c.call.assert_called_once()
+        second.close.assert_awaited_once()
+
+    async def test_midread_disconnect_reports_error_once(self):
+        ctx = BrowserCtx()
+        async def read(page, a, *args):
+            if ctx.connected:
+                ctx.connected = False
+                raise ConnectionError("browser closed")
+            return dict(fake(a), shipper="Amazon")
+        async def restart():
+            return BrowserCtx()
+        await self.recovery(ctx, restart, read)
+        self.assertEqual([x["result"] for x in self.c.receipts], ["error", "ok"])
+        self.assertTrue(self.c.receipts[0]["operatorIssue"])
+
+    async def test_restart_bound_and_guard(self):
+        for error, count in [(OSError("offline"), 3), (lab.Halt("验证页"), 1),
+                             (live.Pairing("重新配对"), 1), (lab.Halt("HTTP 429"), 1)]:
+            self.ctl = runner.Control()
+            calls = []
+            async def restart():
+                calls.append(True)
+                raise error
+            await self.recovery(BrowserCtx(False), restart)
+            self.assertEqual(len(calls), count)
+            self.assertTrue(self.ctl.stop.is_set())
+            self.assertFalse(self.c.claimed)
+
+    async def test_manual_stop_during_recovery(self):
+        def emit(k, v):
+            if k == "cooldown" and v:
+                self.ctl.stop.set()
+        calls = []
+        async def restart():
+            calls.append(True)
+        await self.recovery(BrowserCtx(False), restart, emit=emit)
+        self.assertFalse(calls)
+
+    async def test_standby_disconnect_resumes_continuous_run(self):
+        ctx = BrowserCtx()
+        calls = []
+        def claim(op, body):
+            calls.append(op)
+            if len(calls) == 1:
+                ctx.connected = False
+            else:
+                self.ctl.stop.set()
+            return dict(task=None)
+        self.c.call = claim
+        async def restart():
+            calls.append("restart")
+            return BrowserCtx()
+        with patch.object(live, "IDLE_DELAYS", (0,)):
+            await self.recovery(ctx, restart, limit=0)
+        self.assertEqual(calls, ["claim", "restart", "claim"])
+
+    async def test_all_lanes_disconnect_share_one_restart(self):
+        ctx = BrowserCtx()
+        ready = asyncio.Event()
+        starts = []
+        restarts = []
+        async def read(page, a, *args):
+            starts.append(a)
+            if len(starts) == 3:
+                ctx.connected = False
+                ready.set()
+            await ready.wait()
+            return dict(fake(a), shipper="Amazon")
+        async def restart():
+            restarts.append(len(self.c.receipts))
+            return BrowserCtx()
+        await self.recovery(ctx, restart, read, limit=4)
+        self.assertEqual(restarts, [3])
+        self.assertEqual(len(self.c.receipts), 4)
+
+    async def test_challenge_with_disconnect_does_not_restart(self):
+        ctx = BrowserCtx()
+        calls = []
+        async def read(*args):
+            ctx.connected = False
+            raise lab.Halt("验证页")
+        async def restart():
+            calls.append(True)
+        msg = await self.recovery(ctx, restart, read)
+        self.assertIn("保护暂停", msg)
+        self.assertFalse(calls)
 
     async def run_live(self, read, n=9, rpm=6):
         j = live.create(self.db, "CD1", dict(cfg, slots=6, rpm=rpm), n)

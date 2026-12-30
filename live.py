@@ -29,6 +29,7 @@ def gear_index(rpm, slots):
 RECOVERY_SECONDS = 300
 BACKOFF = (30, 60, 120, 300)
 REPORT_RETRIES = (2, 4, 8)
+RESTART_DELAYS = (10, 30, 60)
 
 
 class AdaptiveRate:
@@ -307,11 +308,22 @@ def create(db, shop, cfg, limit=0):
         ).lastrowid
 
 
-async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
+async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     cfg = db.config(j)
     gate = asyncio.Lock()
     # None means the new tab has not yet passed the first page guard.
     readers = {}
+
+    def disconnected():
+        return hasattr(ctx, "browser") and not ctx.browser.is_connected()
+
+    async def lost_browser(exc):
+        if isinstance(exc, lab.Halt):
+            return False
+        # A page can receive TargetClosed before the browser disconnect event.
+        if not disconnected() and "has been closed" in str(exc):
+            await asyncio.sleep(0.5)
+        return disconnected()
 
     def can_open():
         now = time.monotonic()
@@ -365,17 +377,15 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
         page = None
         try:
             while not ctl.stop.is_set():
-                if hasattr(ctx, "browser") and not ctx.browser.is_connected():
-                    stop("Chrome 已关闭，已停止领取")
+                if disconnected():
                     return
                 emit("slot", (i, "", "等待领取"))
                 async with gate:
                     if drained or (cfg["limit"] and claimed >= cfg["limit"]):
                         return
-                    if not await pace.enter(ctl, can_open):
+                    if not await pace.enter(ctl, can_open, cancelled=disconnected):
                         return
-                    if hasattr(ctx, "browser") and not ctx.browser.is_connected():
-                        stop("Chrome 已关闭，已停止领取")
+                    if disconnected():
                         return
                     started = time.monotonic()
                     if pause_generation != ctl.pause.generation:
@@ -461,7 +471,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
                         read_errors = 0
                 except Exception as exc:
                     reason = runner.short(exc)
-                    if isinstance(exc, lab.TransportFailure):
+                    if await lost_browser(exc):
+                        reason = "Chrome 断开，未完成读取，交由 CD 安排重试"
+                    elif isinstance(exc, lab.TransportFailure):
                         read_errors += 1
                         if read_errors >= 3:
                             pace.next = max(pace.next, time.monotonic() + 300)
@@ -555,8 +567,12 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
                         stop("Chrome 已关闭")
                         break
                     await asyncio.sleep(0.2)
-                if page and not page.is_closed():
-                    await page.close()
+                if page and not page.is_closed() and not disconnected():
+                    try:
+                        await page.close()
+                    except Exception as exc:
+                        if not await lost_browser(exc):
+                            raise
                 page = None
                 if r["result"] == "error" or "重采" in ack:
                     log(a + " " + r["note"])
@@ -566,9 +582,60 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
             readers.pop(i, None)
             emit("slot", (i, "", "空闲"))
 
-    await asyncio.gather(
-        *(lane(i) for i in range(min(cfg["slots"], cfg["limit"] or cfg["slots"])))
-    )
+    # Drain every lane before replacing the shared session. Keep the same
+    # batch, rate controller, protection counters and remaining claim budget.
+    attempts = 0
+    while True:
+        before = done
+        await asyncio.gather(
+            *(lane(i) for i in range(min(cfg["slots"], cfg["limit"] or cfg["slots"])))
+        )
+        if (ctl.stop.is_set() or drained or (cfg["limit"] and claimed >= cfg["limit"])
+                or not disconnected()):
+            break
+        if restart is None:
+            stop("Chrome 已关闭，已停止领取")
+            break
+        if done > before:
+            attempts = 0
+        waiting = False
+        emit("standby", None)
+        speed.idle()
+        log(f"Chrome 连接断开 · 已领取 {claimed} 件 · 有效回传 {done} 件")
+        while not ctl.stop.is_set():
+            if attempts >= len(RESTART_DELAYS):
+                stop("Chrome 连续 3 次未恢复有效盘点，已停止领取，请检查盘点环境")
+                break
+            pace.next = max(pace.next, time.monotonic() + RESTART_DELAYS[attempts])
+            attempts += 1
+            notice = f"Chrome 已断开 · 等待自动恢复 {attempts}/3"
+            log(notice)
+            emit("cooldown", (notice, pace.next))
+            while not ctl.stop.is_set() and (ctl.pause.is_set() or time.monotonic() < pace.next):
+                await asyncio.sleep(0.1)
+            emit("cooldown", None)
+            if ctl.stop.is_set():
+                break
+            emit("status", f"正在恢复 Chrome {attempts}/3 · 检查 CD 连接和邮编")
+            try:
+                ctx = await restart()
+                if ctl.stop.is_set():
+                    break
+                if disconnected():
+                    raise ConnectionError("Chrome 再次断开")
+            except Exception as exc:
+                if (isinstance(exc, (Pairing, Conflict, ValueError, RuntimeError))
+                        or isinstance(exc, lab.Halt) and not isinstance(exc, lab.TransportFailure)
+                        or not retryable(exc)):
+                    stop("恢复保护暂停 · " + runner.short(exc))
+                    break
+                log(f"恢复失败 {attempts}/3 · " + runner.short(exc))
+                continue
+            log("Chrome 已恢复 · CD 核验通过 · 邮编 93120 · 继续原批次")
+            emit("status", "Chrome 已恢复 · 等待领取")
+            break
+        if ctl.stop.is_set():
+            break
     return (
         halt or ("已停止" if ctl.stop.is_set() else "本轮结束")
     ) + f" · 领取 {claimed} 件 · 有效回传 {done} 件"
@@ -604,15 +671,32 @@ async def execute(j, ctl, emit, path=None):
         tmp.mkdir(exist_ok=True)
         os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
         async with lab.async_playwright() as pw:
-            ctx = await lab.launch(pw, persistent=True)
-            try:
+            ctx = None
+
+            async def open_session(recheck=True):
+                nonlocal ctx
+                if ctx is not None:
+                    if ctx.browser.is_connected():
+                        await asyncio.wait_for(ctx.close(), 15)
+                    ctx = None
+                if recheck:
+                    await asyncio.to_thread(client.probe)
+                    if ctl.stop.is_set():
+                        return None
+                ctx = await lab.launch(pw, persistent=True)
+                if ctl.stop.is_set():
+                    return None
                 first = ctx.pages[0] if ctx.pages else await ctx.new_page()
                 postal = await asyncio.wait_for(lab.locate(first), 70)
                 await first.goto("about:blank")
                 emit("log", f"盘点 Chrome · 邮编{postal} 93120 · 卖家精灵{lab.seller_status()} · {NAME}")
-                msg = await pump(db, j, ctl, emit, ctx, client)
+                return ctx
+
+            try:
+                await open_session(recheck=False)
+                msg = await pump(db, j, ctl, emit, ctx, client, restart=open_session)
             finally:
-                if ctx.browser.is_connected():
+                if ctx is not None and ctx.browser.is_connected():
                     await ctx.close()
     except Exception as e:
         msg = "未继续领取 · " + runner.short(e)
