@@ -69,6 +69,19 @@ class BatchSelection(unittest.TestCase):
         self.win.start()
         self.assertFalse(self.win.active)
 
+    def test_timing_summary(self):
+        j = desk.live.create(self.db, "CD1", dict(self.win.cfg, slots=3, rpm=22))
+        self.win.reload(j)
+        self.win.tabs.setCurrentIndex(5)
+        self.assertIn("等待", self.win.timing_title.text())
+        for i in range(101):
+            self.win.stage_rows.append({"guard": i / 100})
+        self.win.timing_summary()
+        row = list(desk.live.STAGES).index("guard")
+        self.assertEqual(self.win.timings.item(row, 1).text(), "100")
+        self.assertEqual(self.win.timings.item(row, 3).text(), "0.950")
+        self.assertEqual(self.win.timings.item(row, 4).text(), "1.000")
+
     def test_gear_changes_both_fields(self):
         win = self.win
         for i, (rpm, slots) in enumerate([(10, 1), (15, 2), (18, 2), (22, 3)]):

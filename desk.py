@@ -1,5 +1,7 @@
 import sys, os, time, asyncio, threading, queue, json, traceback
 from pathlib import Path
+from collections import deque
+from math import ceil
 
 # Start directly with the base interpreter on Windows. The uv redirector
 # causes sandboxed Chrome to exit before its first tab on this PC.
@@ -43,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "3.3.0"
+VERSION = "3.3.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -418,6 +420,15 @@ class Window(QMainWindow):
         self.logbox.setReadOnly(True)
         self.logbox.setMaximumBlockCount(2000)
         self.tabs.addTab(self.logbox, "运行日志")
+        timing = QWidget()
+        self.tabs.addTab(timing, "阶段耗时")
+        timing_layout = QVBoxLayout(timing)
+        timing_layout.setContentsMargins(0, 4, 0, 0)
+        self.timing_title = label(timing_layout, "", "section")
+        self.timings = table(["阶段", "次数", "平均秒", "P95 秒", "最近秒", "说明"],
+                             [155, 68, 80, 80, 80])
+        self.timings.verticalHeader().setDefaultSectionSize(28)
+        timing_layout.addWidget(self.timings)
         self.views = [self.list]
         for i in (2, 3):
             t = table(store.HEAD[:8] + ["说明"], [122, 103, 80, 108, 88, 80, 110, 92])
@@ -704,6 +715,9 @@ class Window(QMainWindow):
     def load_job(self):
         self.j = self.jobs.currentData()
         self.rows = {a: (b, r) for a, b, r in self.db.rows(self.j)}
+        self.stage_rows = deque((r["stages"] for _, r in self.rows.values()
+                                 if r and r.get("stages")), maxlen=100)
+        self.recent_valid = deque()
         self.done = sum(r is not None for b, r in self.rows.values())
         self.errors = sum(
             r is not None and r["result"] == "error" for b, r in self.rows.values()
@@ -738,6 +752,7 @@ class Window(QMainWindow):
                 "CD 回传" if self.parameters.get("live") else "对照"
             )
         self.tabs.setTabEnabled(3, not self.parameters.get("live"))
+        self.tabs.setTabEnabled(5, bool(self.parameters.get("live")))
         self.q.clear()
         self.redraw()
         self.buttons()
@@ -771,10 +786,42 @@ class Window(QMainWindow):
                 if v != ""
             )
         )
+        if r and r.get("stages"):
+            diag.setDetailedText("\n".join(f"{name}    {r['stages'][key]:.3f} 秒"
+                                for key, name in live.STAGES.items() if key in r["stages"]))
         diag.exec()
+
+    def timing_summary(self):
+        samples = self.stage_rows
+        title = f"最近 {len(samples)} 件 · P95 表示 95% 的样本不超过该耗时"
+        if self.active and time.monotonic() - self.started >= 300:
+            title += f"    近 5 分钟有效回传 {len(self.recent_valid)/5:.1f} 件/分"
+        self.timing_title.setText(title if samples else "等待正式盘点回传 · 旧版批次没有阶段数据")
+        notes = {
+            "queue": "等待其他通道让出领取位置，通道间有重叠",
+            "pace": "含限速、保护、待机和空页准备",
+            "guardWait": "调度到点时仍需等待前页检查的时间",
+            "prepare": "在等待期间创建空白页，不访问商品",
+            "claim": "含 CD 网络与服务处理",
+            "tab": "已提前准备好时接近零",
+            "guard": "从开始访问到通过初检或中断",
+            "read": "含页面稳定、完整读取及判定",
+            "report": "含回传重试",
+            "total": "不含排队、调度和提前建页",
+            "interval": "相邻两次访问，含空闲；20 件/分约 3 秒",
+        }
+        self.timings.setRowCount(len(live.STAGES))
+        for i, (key, name) in enumerate(live.STAGES.items()):
+            values = [s[key] for s in samples if key in s]
+            n = len(values)
+            stats = ([f"{x:.3f}" for x in (sum(values)/n, sorted(values)[ceil(.95*n)-1], values[-1])]
+                     if n else ["—"]*3)
+            cells(self.timings, i, [name, n, *stats, notes[key]])
 
     def redraw(self):
         idx = self.tabs.currentIndex()
+        if idx == 5:
+            self.timing_summary()
         self.q.setVisible(idx in (1, 2, 3))
         if idx not in [1, 2, 3]:
             return
@@ -1088,7 +1135,11 @@ class Window(QMainWindow):
                 )
 
     def tick(self):
+        while self.recent_valid and self.recent_valid[0] < time.monotonic() - 300:
+            self.recent_valid.popleft()
         if time.monotonic() - self.last_hw > 2:
+            if self.active and self.tabs.currentIndex() == 5:
+                self.timing_summary()
             self.last_hw = time.monotonic()
             self.hw.setText(
                 f"本机 CPU  {psutil.cpu_percent():.0f}%     内存  {psutil.virtual_memory().percent:.0f}%"
@@ -1106,6 +1157,12 @@ class Window(QMainWindow):
                 a, r = v
                 b = self.rows.get(a, ({}, None))[0]
                 self.rows[a] = (b, r)
+                if r.get("stages"):
+                    self.stage_rows.append(r["stages"])
+                    if r["result"] != "error":
+                        self.recent_valid.append(time.monotonic())
+                    if self.tabs.currentIndex() == 5:
+                        self.timing_summary()
                 self.session += 1
                 self.done += 1
                 self.warn += self.warning(r)

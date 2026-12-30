@@ -389,6 +389,40 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.claimed, 1)
         self.assertTrue(self.ctl.stop.is_set())
 
+    async def test_preparation_overlaps_only_blank_tab_and_preserves_spacing(self):
+        starts = []
+        self.pace.interval = .055
+        async def guarded(page, a, *args, on_ready):
+            starts.append(time.monotonic())
+            await asyncio.sleep(.08)
+            self.assertEqual(self.c.claimed, len(starts))
+            on_ready()
+            await asyncio.sleep(.015)
+            return dict(fake(a), shipper="Amazon")
+        with patch.object(lab, "one", guarded):
+            rows = await self.run_live(guarded, 4, rpm=22)
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(b-a >= .08 for a,b in zip(starts, starts[1:])))
+        stages = [r["stages"] for _,_,r in rows]
+        self.assertNotIn("prepare", stages[0])
+        self.assertTrue(any("prepare" in s for s in stages[1:]))
+        self.assertTrue(any(s["guardWait"] > 0 for s in stages))
+        for s in stages:
+            self.assertGreaterEqual(s["guard"], .079)
+            self.assertGreaterEqual(s["read"], .014)
+            self.assertGreaterEqual(s["total"], s["read"] + s["guard"] - .002)
+        self.assertFalse(any("stages" in body for body in self.c.receipts))
+
+    async def test_high_gear_guard_stops_prepared_lane(self):
+        self.pace.interval = .05
+        async def guarded(page, a, *args, on_ready):
+            await asyncio.sleep(.08)
+            raise lab.Halt("HTTP 429")
+        with patch.object(lab, "one", guarded):
+            await self.run_live(guarded, 4, rpm=22)
+        self.assertEqual(self.c.claimed, 1)
+        self.assertTrue(self.ctl.stop.is_set())
+
     async def test_no_replay_after_unknown_claim(self):
         from unittest.mock import Mock
         self.c.call = Mock(side_effect=TimeoutError("timeout"))

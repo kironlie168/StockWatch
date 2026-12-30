@@ -11,6 +11,12 @@ IDLE_DELAYS = (8, 15, 30)
 PAUSED_DELAY = 45
 MAX_RPM = max(PRESETS.values())
 SLOW_PAGE = 8
+STAGES = {
+    "queue": "通道排队", "pace": "调度等待", "guardWait": "其中等前页初检",
+    "prepare": "提前建空页", "claim": "领取往返", "tab": "领取后建页",
+    "guard": "导航及初检", "read": "商品读取与判定", "report": "回传往返",
+    "total": "领取至回传", "interval": "全机开页间隔",
+}
 
 
 def start_rate(limit):
@@ -331,16 +337,30 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             stamp is not None and now - stamp < SLOW_PAGE for stamp in readers.values()
         )
 
-    async def open_product(i, page, asin, days):
+    last_open = None
+
+    async def open_product(i, page, asin, days, stages):
+        nonlocal last_open
         opened = time.monotonic()
+        if last_open is not None:
+            stages["interval"] = opened - last_open
+        last_open = opened
         pace.next = max(pace.next, opened + pace.interval)
         def ready():
+            stages["guard"] = time.monotonic() - opened
             readers[i] = opened
             pace.notify()
-        if read is lab.one:
-            return await read(page, asin, days, True, on_ready=ready)
-        ready()
-        return await read(page, asin, days, True)
+        try:
+            if read is lab.one:
+                return await read(page, asin, days, True, on_ready=ready)
+            ready()
+            return await read(page, asin, days, True)
+        finally:
+            elapsed = time.monotonic() - opened
+            if "guard" in stages:
+                stages["read"] = elapsed - stages["guard"]
+            else:
+                stages["guard"] = elapsed
 
     claimed = done = errors = gaps = read_errors = claim_failures = 0
     empty_polls = 0
@@ -375,19 +395,64 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
         nonlocal claimed, done, errors, gaps, read_errors, pause_generation, claim_failures
         nonlocal empty_polls, waiting, drained
         page = None
+        async def discard_blank():
+            nonlocal page
+            blank, page = page, None
+            if blank and not blank.is_closed() and not disconnected():
+                try:
+                    await blank.close()
+                except Exception as exc:
+                    if not await lost_browser(exc):
+                        raise
+
         try:
             while not ctl.stop.is_set():
                 if disconnected():
                     return
                 emit("slot", (i, "", "等待领取"))
+                queued = time.monotonic()
                 async with gate:
                     if drained or (cfg["limit"] and claimed >= cfg["limit"]):
                         return
-                    if not await pace.enter(ctl, can_open, cancelled=disconnected):
+                    turn = time.monotonic()
+                    stages = {"queue": turn - queued}
+                    # Only the next lane may prepare a blank tab. Never prefetch
+                    # CD work or navigate until both pacing and page guards pass.
+                    if claimed and not waiting and speed.rate >= 20 and cfg["slots"] >= 3:
+                        # Do not compete with the preceding page's initial burst.
+                        while (1 < pace.next - time.monotonic() <= pace.interval + 0.1
+                               and not ctl.stop.is_set() and not ctl.pause.is_set()
+                               and not speed.recovering and not disconnected()):
+                            await asyncio.sleep(0.05)
+                    if (claimed and not waiting and speed.rate >= 20 and cfg["slots"] >= 3
+                            and not speed.recovering and not ctl.pause.is_set()
+                            and not ctl.stop.is_set() and not disconnected()
+                            and 0 < pace.next - time.monotonic() <= 1):
+                        try:
+                            preparing = time.monotonic()
+                            page = await asyncio.wait_for(ctx.new_page(), 20)
+                            stages["prepare"] = time.monotonic() - preparing
+                        except Exception as exc:
+                            if await lost_browser(exc):
+                                return
+                            raise
+                    blocked_at = None
+                    def eligible():
+                        nonlocal blocked_at
+                        if None in readers.values() and blocked_at is None:
+                            blocked_at = time.monotonic()
+                        if blocked_at is not None and None not in readers.values():
+                            stages["guardWait"] = time.monotonic() - blocked_at
+                            blocked_at = None
+                        return can_open()
+                    if not await pace.enter(ctl, eligible, cancelled=disconnected):
+                        await discard_blank()
                         return
                     if disconnected():
                         return
                     started = time.monotonic()
+                    stages["pace"] = started - turn
+                    stages.setdefault("guardWait", 0)
                     if pause_generation != ctl.pause.generation:
                         pause_generation = ctl.pause.generation
                         speed.interrupt()
@@ -403,6 +468,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             ),
                         )
                     except OSError as exc:
+                        await discard_blank()
                         if waiting:
                             emit("standby", None)
                             waiting = False
@@ -417,8 +483,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         backoff(f"CD 忙或连接未建立 · 领取重试 {claim_failures}/3")
                         continue
                     claim_failures = 0
+                    stages["claim"] = time.monotonic() - started
                     t = ans["task"]
                     if t is None:
+                        await discard_blank()
                         if cfg["limit"]:
                             drained = True
                             return
@@ -453,9 +521,12 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 deadline = started + t["seconds"] - 4
                 attention = False
                 try:
-                    page = await asyncio.wait_for(ctx.new_page(), 20)
+                    tab_start = time.monotonic()
+                    if page is None or page.is_closed():
+                        page = await asyncio.wait_for(ctx.new_page(), 20)
+                    stages["tab"] = time.monotonic() - tab_start
                     r = await asyncio.wait_for(
-                        open_product(i, page, a, t["deliveryDays"]),
+                        open_product(i, page, a, t["deliveryDays"], stages),
                         min(65, max(1, deadline - time.monotonic() - 15)),
                     )
                     if r.get("asin") != a:
@@ -524,6 +595,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 if speed.rate <= 10 or (opened is not None and time.monotonic() - opened >= SLOW_PAGE):
                     pace.next = max(pace.next, time.monotonic() + min(3, pace.interval / 4))
                 emit("slot", (i, a, "回传中"))
+                report_start = time.monotonic()
                 try:
                     ack = await report(client, t, r, deadline, backoff)
                 except Conflict as e:
@@ -543,12 +615,16 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             and attempt_generation == speed.generation
                             and not ctl.pause.is_set() and pause_generation == ctl.pause.generation):
                         speed.success(time.monotonic() - started)
+                finished = time.monotonic()
+                stages["report"] = finished - report_start
+                stages["total"] = finished - started
                 r = {k: v for k, v in r.items() if k not in ("lease", "id")}
                 r.update(
+                    stages={k: round(v, 3) for k, v in stages.items()},
                     slot=i + 1,
                     time=store.now(),
                     days=t["deliveryDays"],
-                    sec=round(time.monotonic() - started, 2),
+                    sec=round(stages["total"], 2),
                     ack=ack,
                     task=t["id"],
                     note=f"#{t['id']} · {ack} · {r.get('readPath', '读取异常')} · "
