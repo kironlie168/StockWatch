@@ -1,0 +1,428 @@
+import asyncio, re, time, csv, datetime as dt, json, os
+from pathlib import Path
+from urllib.parse import urlsplit
+from playwright.async_api import async_playwright
+
+ROOT = Path(__file__).resolve().parent
+from check import inspect_page
+
+BASE = "https://www.amazon.fr"
+ZIP = "93120"
+PROFILE = ROOT / "data" / "chrome" / ("fr-" + ZIP)
+SELLER_ID = "lnbmbgocenenhhhdojdielgnmeflbnfb"
+SELLER_STORE = "https://chromewebstore.google.com/detail/" + SELLER_ID + "?hl=zh-CN"
+
+
+def seller_status(profile=None):
+    folder = (profile or PROFILE) / "Default"
+    uncertain = False
+    for name in ("Secure Preferences", "Preferences"):
+        try:
+            settings = json.loads((folder / name).read_text("utf-8-sig"))
+            info = settings.get("extensions", {}).get("settings", {}).get(SELLER_ID)
+            if not info:
+                continue
+            version = Path(info.get("path", "")).name
+            if not re.fullmatch(r"\d+(?:\.\d+)*(?:_\d+)?", version):
+                return "状态待确认"
+            manifest = folder / "Extensions" / SELLER_ID / version / "manifest.json"
+            if not manifest.is_file():
+                return "安装文件缺失"
+            disabled = info.get("disable_reasons") or info.get("state") == 0
+            return ("已停用 " if disabled else "已安装 ") + version.split("_")[0]
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError, AttributeError):
+            uncertain = True
+    if uncertain or (folder / "Extensions" / SELLER_ID).exists():
+        return "状态待确认"
+    return "未安装"
+SAMPLE = "B09BFF7XBT B07LDH3TWM B08HVSC3B7 B0052WS79W B0CQHW6YD8 B006GMTSD6"
+
+
+class Halt(Exception):
+    pass
+
+
+class TransportFailure(Halt):
+    """Connection failed before the site returned any main-document response."""
+
+
+async def guard(page, status, postal=True):
+    if status != 200:
+        raise Halt(f"HTTP {status}，已停止访问")
+    u = urlsplit(page.url)
+    if u.hostname != "www.amazon.fr" or u.scheme != "https":
+        raise Halt("站点不符")
+    title = await page.title()
+    if (
+        u.path.startswith("/ap/")
+        or await page.locator(
+            "#authportal-main-section, #ap_email:visible, #ap_email_login:visible, #ap_password:visible"
+        ).count()
+        or re.fullmatch(
+            r"\s*(?:amazon(?:\.fr)?\s*[-:|–]?\s*)?(?:sign[ -]?in|se connecter|connexion)(?:\s*[-:|–]?\s*amazon(?:\.fr)?)?\s*",
+            title,
+            re.I,
+        )
+    ):
+        raise Halt("登录页，已停止访问")
+    if await page.locator(
+        '#captchacharacters,form[action*="validateCaptcha"],#auth-captcha-image,form[action*="validateChallenge"],#challenge-container'
+    ).count() or re.search("captcha|robot check", title, re.I):
+        raise Halt("验证页，已停止访问")
+    if u.path.startswith("/errors/") or re.search(
+        "toutes nos excuses|désolé|sorry|access denied", title, re.I
+    ):
+        raise Halt("站点错误页，已停止访问 · " + title[:70])
+    if (
+        postal
+        and not await page.locator("#glow-ingress-line2")
+        .filter(has_text=re.compile(r"\b93120\b"))
+        .count()
+    ):
+        raise Halt("配送邮编未确认，已停止访问")
+    return title
+
+
+async def navigate(p, url):
+    # Some pages are initially accepted (202) and navigate again on their own.
+    # Never parse a 202 body or retry a login, a challenge or throttled response.
+    import asyncio
+    from playwright.async_api import TimeoutError as PageTimeout, Error as PageError
+
+    responses = asyncio.Queue()
+
+    def main_document(res):
+        if res.request.is_navigation_request() and res.frame == p.main_frame:
+            responses.put_nowait(res)
+
+    p.on("response", main_document)
+    try:
+        try:
+            res = await p.goto(url, wait_until="domcontentloaded", timeout=45000)
+        except PageError as exc:
+            if responses.empty() and any(code in str(exc) for code in (
+                "net::ERR_INTERNET_DISCONNECTED", "net::ERR_NETWORK_CHANGED",
+                "net::ERR_NAME_NOT_RESOLVED", "net::ERR_CONNECTION_TIMED_OUT",
+            )):
+                raise TransportFailure("网络连接失败，未收到商品页") from exc
+            raise
+        if not res or res.status != 202:
+            return res
+        title = await p.title()
+        if (
+            re.search(
+                "captcha|robot check|sign.in|connexion|se connecter|access denied",
+                title,
+                re.I,
+            )
+            or await p.locator(
+                "#captchacharacters, #auth-captcha-image, #authportal-main-section,form[action*=validateCaptcha],form[action*=validateChallenge]"
+            ).count()
+        ):
+            raise Halt("登录或验证页，已停止访问")
+        async with asyncio.timeout(10):
+            while True:
+                next_doc = await responses.get()
+                if next_doc.status == 202 or 300 <= next_doc.status < 400:
+                    continue
+                if next_doc.status != 200:
+                    return next_doc
+                await next_doc.finished()
+                await p.wait_for_load_state("domcontentloaded")
+                if p.url.split("#")[0] != next_doc.url.split("#")[0]:
+                    raise Halt("页面跳转未完成")
+                return next_doc
+    except (TimeoutError, PageTimeout):
+        raise Halt("页面加载或验证未完成，已停止访问")
+    finally:
+        p.remove_listener("response", main_document)
+
+
+async def locate(p):
+    res = await navigate(p, BASE + "/")
+    await asyncio.sleep(1.2)
+    await guard(p, res.status if res else 0, False)
+    decline = p.locator("#sp-cc-rejectall")
+    if await decline.is_visible():
+        await decline.click()
+    changed = False
+    if (
+        not await p.locator("#glow-ingress-line2")
+        .filter(has_text=re.compile(r"\b93120\b"))
+        .count()
+    ):
+        changed = True
+        await p.locator("#nav-global-location-popover-link").click()
+        await p.locator("#GLUXZipUpdateInput").fill(ZIP, timeout=20000)
+        await p.locator("#GLUXZipUpdate input").first.click()
+        await asyncio.sleep(1.8)
+        for sel in [
+            "#GLUXConfirmClose",
+            "#GLUXConfirmClose-announce",
+            "#GLUXZipConfirmationValue + input",
+        ]:
+            if await p.locator(sel).first.is_visible():
+                await p.locator(sel).first.click()
+                break
+        await asyncio.sleep(2)
+    for _ in range(16):
+        await guard(p, 200, False)
+        if (
+            await p.locator("#glow-ingress-line2")
+            .filter(has_text=re.compile(r"\b93120\b"))
+            .count()
+        ):
+            break
+        await asyncio.sleep(0.5)
+    else:
+        res = await p.reload(wait_until="domcontentloaded", timeout=25000)
+        await guard(p, res.status if res else 0, False)
+        await asyncio.sleep(2)
+    await guard(p, 200)
+    return "已设置" if changed else "已沿用"
+
+
+async def launch(pw, light=False, *, persistent=False):
+    # Old callers may pass light=True. Always use visible Chrome and normal resource loading.
+    if persistent:
+        PROFILE.mkdir(parents=True, exist_ok=True)
+        ctx = await pw.chromium.launch_persistent_context(
+            str(PROFILE), channel="chrome", headless=False, chromium_sandbox=True,
+            locale="fr-FR", no_viewport=True,
+            ignore_default_args=["--disable-extensions", "--disable-component-extensions-with-background-pages",
+                                 "--disable-component-update", "--disable-background-networking"],
+        )
+    else:
+        browser = await pw.chromium.launch(channel="chrome", headless=False, chromium_sandbox=True)
+        ctx = await browser.new_context(locale="fr-FR", no_viewport=True)
+    ctx.set_default_timeout(9000)
+    return ctx
+
+
+from threading import Event
+
+
+async def manage_environment(action):
+    tmp = ROOT / "runtime"
+    tmp.mkdir(exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
+    async with async_playwright() as pw:
+        ctx = await launch(pw, persistent=True)
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            if action == 1:
+                result = await asyncio.wait_for(locate(page), 70)
+                await page.goto("about:blank")
+                return f"邮编{result} {ZIP}"
+            url = {2: SELLER_STORE, 3: "chrome://extensions/", 4: BASE + "/"}[action]
+            await page.goto(url, wait_until="commit", timeout=30000)
+            while ctx.browser.is_connected() and ctx.pages:
+                await asyncio.sleep(0.3)
+            return "盘点 Chrome 已关闭"
+        finally:
+            if ctx.browser.is_connected():
+                await ctx.close()
+
+
+def codes(raw):
+    ids = list(dict.fromkeys(re.split(r"[,，\s;；]+", raw.strip().upper())))
+    if not 1 <= len(ids) <= 50 or any(not re.fullmatch("[A-Z0-9]{10}", a) for a in ids):
+        raise ValueError("请输入 1 至 50 个十位 ASIN，空格或换行分隔")
+    return ids
+
+
+# Match the stable-read conditions of the CD Next Yingdao client.
+PROBE = """() => {
+ const one=s=>document.querySelector(s);
+ const text=s=>(one(s)?.innerText||'').trim();
+ const id=one('#ASIN')?.value, title=text('#productTitle');
+ const box=text('#desktop_buybox')||text('#buybox');
+ const src=one('#landingImage')?.getAttribute('src');
+ if(document.readyState==='loading'||!id||!title||!box.includes('Amazon')||
+ !box.includes('€')||!box.includes('Livraison')||!text('#glow-ingress-line2')||
+ !one('#availability, #availabilityInsideBuyBox')||!src)return null;
+ return [location.href,document.title,id,title,box,src];
+}"""
+
+
+async def snapshot(p, task):
+    title = await guard(p, 200)
+    url = p.url
+    html = await p.content()
+    if p.url != url:
+        raise Halt("取页期间商品地址改变，已暂停")
+    # Same system-local date as Yingdao, delivery window still comes from CD.
+    row, stop = await asyncio.to_thread(inspect_page, task, url, html, title)
+    if stop:
+        raise Halt(row["note"])
+    return row
+
+
+async def stable_read(p, task):
+    previous = None
+    deadline = time.monotonic() + 7
+    while time.monotonic() < deadline:
+        current = await p.evaluate(PROBE)
+        if (
+            current
+            and current[2] == task["asin"]
+            and current[0].split("?")[0] == BASE + "/dp/" + task["asin"]
+        ):
+            if current == previous:
+                row = await snapshot(p, task)
+                if (
+                    row.get("result") == "ok"
+                    and all(row.get(k) for k in ("price", "shipper", "title", "image"))
+                    and current == await p.evaluate(PROBE)
+                ):
+                    return row
+                return None
+            previous = current
+        else:
+            previous = None
+            if await p.evaluate("document.readyState==='complete'"):
+                break
+        await asyncio.sleep(0.32)
+    return None
+
+
+async def one(p, a, days, detail=False, *, on_ready=None):
+    res = await navigate(p, BASE + "/dp/" + a + "?psc=1")
+    await guard(p, res.status if res else 0, False)
+    if on_ready is not None:
+        on_ready()
+    task = dict(id=0, lease="offline", asin=a, deliveryDays=days)
+    row = await stable_read(p, task)
+    if row is None:
+        await p.wait_for_load_state("load", timeout=45000)
+        await asyncio.sleep(1.5)
+        row = await snapshot(p, task)
+        row["readPath"] = "完整读取"
+    else:
+        row["readPath"] = "稳定快读"
+    note = row.get("note", "")
+    result = {"ok": "合格", "late": "配送超时", "empty": "缺货", "error": "待复核"}[
+        row["result"]
+    ]
+    if row.get("thirdParty"):
+        result = "非亚马逊发货"
+    elif (
+        row.get("pageMissing")
+        or row.get("asinRedirect")
+        or "缺项" in note
+        or "变化" in note
+    ):
+        result = "待复核"
+    elif result == "缺货" and re.search(r"库存不足|reste|plus que", note, re.I):
+        result = "库存不足"
+    elif result == "缺货" and "延迟" in note:
+        result = "延迟发货"
+    if detail:
+        return dict(label=result, **row)
+    return [
+        result,
+        row.get("price") or row.get("referencePrice") or "",
+        row.get("shipper") or "",
+        note.replace("缺项清零", "缺项"),
+        row.get("title", ""),
+    ]
+
+
+async def run(raw=SAMPLE, n=2, days=5, stop=None, emit=print):
+    ids = codes(raw)
+    if n not in (1, 2, 3, 4, 6, 8) or not 1 <= days <= 60:
+        raise ValueError("参数错误")
+    stop = stop or Event()
+    import os
+
+    tmp = ROOT / "runtime"
+    tmp.mkdir(exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
+    async with async_playwright() as pw:
+        ctx = await launch(pw)
+        try:
+            first = await ctx.new_page()
+            emit("核对法国站配送邮编 93120")
+            await locate(first)
+            emit("配送邮编 93120 已确认 · 正在盘点")
+            pages = [first] + [
+                await ctx.new_page() for _ in range(min(n, len(ids)) - 1)
+            ]
+            folder = ROOT / "reports"
+            folder.mkdir(exist_ok=True)
+            path = folder / (dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".csv")
+            stream = iter(ids)
+            limit = asyncio.Lock()
+            start = time.monotonic()
+            ready = start
+            count = 0
+            reviews = 0
+            with path.open("x", encoding="utf-8-sig", newline="") as out:
+                w = csv.writer(out)
+                w.writerow(
+                    [
+                        "ASIN",
+                        "秒",
+                        "判断",
+                        "页面价格 EUR",
+                        "发货方",
+                        "原因或时效",
+                        "商品标题",
+                        "邮编",
+                        "配送窗口天数",
+                        "完成时间",
+                    ]
+                )
+
+                async def worker(page):
+                    nonlocal count, ready, reviews
+                    while not stop.is_set():
+                        async with limit:
+                            a = next(stream, None)
+                            if not a:
+                                return
+                            await asyncio.sleep(max(0, ready - time.monotonic()))
+                            if stop.is_set():
+                                return
+                            ready = time.monotonic() + 1.0
+                        t = time.monotonic()
+                        try:
+                            data = await one(page, a, days)
+                        except Exception as e:
+                            stop.set()
+                            data = ["中止", "", "", str(e).splitlines()[0][:180], ""]
+                        row = [a, round(time.monotonic() - t, 2), *data]
+                        w.writerow(
+                            [
+                                "'" + v
+                                if isinstance(v, str)
+                                and v.lstrip().startswith(("=", "-", "+", "@"))
+                                else v
+                                for v in row
+                            ]
+                            + [
+                                ZIP,
+                                days,
+                                dt.datetime.now().isoformat(timespec="seconds"),
+                            ]
+                        )
+                        out.flush()
+                        count += 1
+                        reviews += int(data[0] in ("中止", "待复核"))
+                        emit(row)
+
+                await asyncio.gather(*(worker(p) for p in pages))
+            elapsed = time.monotonic() - start
+            emit(
+                ("已停止" if stop.is_set() else "已完成")
+                + f" · {count}/{len(ids)} 件 · 待复核或中止 {reviews} 件 · 耗时 {elapsed:.1f} 秒 · {count * 60 / elapsed:.1f} 件/分（不含启动）"
+            )
+            return path
+        finally:
+            await ctx.browser.close()
+
+
+if __name__ == "__main__":
+    print(asyncio.run(run()))

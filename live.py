@@ -1,0 +1,589 @@
+"""Authenticated CD queue client. Local history never stores bearer tokens or leases."""
+
+import asyncio, hashlib, json, os, re, secrets, socket, ssl, time, urllib.request, urllib.error
+from pathlib import Path
+import lab, runner, store
+
+NAME = "Python-" + socket.gethostname()[:20] + "-FR"
+PRESETS = {"稳速": 6, "标准": 10, "快速": 15, "高速": 20}
+MAX_RPM = max(PRESETS.values())
+SLOW_PAGE = 8
+
+
+def start_rate(limit):
+    return min(limit, 4 if limit <= 6 else 8 if limit <= 10 else 12 if limit <= 15 else 16)
+
+
+def read_limit(rate, slots):
+    return 2 if rate > 10 and slots >= 2 else 1
+
+
+RECOVERY_SECONDS = 300
+BACKOFF = (30, 60, 120, 300)
+REPORT_RETRIES = (2, 4, 8)
+
+
+class AdaptiveRate:
+    """One shared rate for all lanes. Only future claims are throttled."""
+
+    def __init__(self, cfg, log):
+        self.limit = min(MAX_RPM, cfg["rpm"])
+        self.slots = cfg["slots"]
+        self.rate = start_rate(self.limit)
+        self.pace = runner.Pace(self.rate)
+        self.log = log
+        self.samples = []
+        self.ready = time.monotonic() + 15
+        self.recovering = False
+        self.normal_since = self.last_success = None
+        self.generation = 0
+        self.faults = 0
+        self.durations = []
+        log(f"动态调速 · 起步 {self.rate} · 上限 {self.limit} 件/分 · {self.slots} 路")
+
+    def change(self, value, why, now):
+        old = self.rate
+        self.rate = min(self.limit, max(1, value))
+        if old == self.rate:
+            return
+        self.pace.interval = 60 / self.rate
+        if self.rate < old:
+            # Preserve any longer protection pause already in effect.
+            self.pace.next = max(self.pace.next, now + self.pace.interval)
+        self.log(f"动态调速 · {old} → {self.rate} 件/分 · {why}")
+
+    def interrupt(self):
+        self.generation += 1
+        self.normal_since = self.last_success = None
+        self.samples.clear()
+        self.durations.clear()
+        self.ready = time.monotonic() + 15
+
+    def fault(self, why):
+        now = time.monotonic()
+        self.interrupt()
+        self.recovering = True
+        self.change(max(1, self.rate // 2), why, now)
+        self.faults += 1
+        seconds = BACKOFF[min(self.faults, len(BACKOFF)) - 1]
+        self.pace.next = max(self.pace.next, now + seconds)
+        self.log(f"{why} · 暂缓新领取至少 {seconds} 秒 · 连续正常盘点 5 分钟才可提速")
+
+    def idle(self):
+        now = time.monotonic()
+        self.interrupt()
+        self.change(min(start_rate(self.limit), self.rate), "队列空闲或店铺限单", now)
+
+    def success(self, seconds):
+        now = time.monotonic()
+        if self.recovering:
+            if self.last_success is not None and now - self.last_success > self.pace.interval + 75:
+                self.interrupt()
+            if self.normal_since is None:
+                self.normal_since = now
+            self.last_success = now
+            if now - self.normal_since >= RECOVERY_SECONDS:
+                self.recovering = False
+                self.faults = 0
+                self.log("连续正常盘点已满 5 分钟 · 恢复逐步调速")
+        self.durations = self.durations[-4:] + [seconds]
+        if not self.recovering and len(self.durations) == 5 and sum(d >= 12 for d in self.durations) >= 3:
+            self.interrupt()
+            self.recovering = True
+            self.change(max(1, self.rate * 3 // 4), "近 5 件至少 3 件耗时达到 12 秒", now)
+            return
+        self.samples.append(seconds)
+        self.samples = self.samples[-12:]
+        if len(self.samples) < 12 or now < self.ready:
+            return
+        mean = sum(self.samples) / len(self.samples)
+        target = max(1, int(60 * read_limit(self.limit, self.slots) * 0.93 / max(mean, 0.1)))
+        if self.recovering and target > self.rate * 0.85:
+            return
+        self.samples.clear()
+        self.ready = now + 15
+        if target <= self.rate * 0.85:
+            self.change(target, f"近 12 件平均 {mean:.1f} 秒", now)
+        elif target > self.rate:
+            self.change(min(self.rate + 1, target), f"近 12 件平均 {mean:.1f} 秒", now)
+
+
+class Pairing(Exception):
+    pass
+
+
+class Busy(OSError):
+    """CD explicitly rejected this operation before processing it."""
+
+
+def connection_failed(exc):
+    return isinstance(getattr(exc, "reason", exc), (ConnectionRefusedError, socket.gaierror))
+
+
+def retryable(exc):
+    return not isinstance(getattr(exc, "reason", exc), ssl.SSLError)
+
+
+class Conflict(Exception):
+    pass
+
+
+def protect(data, decode=False):
+    import ctypes as c
+
+    class Blob(c.Structure):
+        _fields_ = [("size", c.c_uint32), ("data", c.c_void_p)]
+
+    src = c.create_string_buffer(data)
+    out = Blob()
+    raw = Blob(len(data), c.cast(src, c.c_void_p))
+    crypt = c.WinDLL("crypt32", use_last_error=True)
+    api = crypt.CryptUnprotectData if decode else crypt.CryptProtectData
+    if not api(c.byref(raw), None, None, None, None, 1, c.byref(out)):
+        raise c.WinError(c.get_last_error())
+    try:
+        return c.string_at(out.data, out.size)
+    finally:
+        c.windll.kernel32.LocalFree(c.c_void_p(out.data))
+
+
+class Client:
+    def __init__(self, shop):
+        if shop not in ("CD1", "CD2"):
+            raise ValueError("请选择店铺")
+        self.shop = shop
+        folder = store.DATA
+        folder.mkdir(parents=True, exist_ok=True)
+        host = store.server_host()
+        self.server = f"https://{host}:8794"
+        self.ctx = store.server_context()
+        path = folder / f"{host}.dpapi"
+        if not path.exists():
+            try:
+                protected = protect(secrets.token_hex(32).encode("ascii"))
+                with path.open("xb") as f:
+                    f.write(protected)
+            except FileExistsError:
+                pass
+        self.secret = protect(path.read_bytes(), True).decode("ascii")
+        if not re.fullmatch("[a-f0-9]{64}", self.secret):
+            raise ValueError("本机配对凭据损坏")
+        self.device = hashlib.sha256(self.secret.encode()).hexdigest()
+
+    def call(self, op, body):
+        if op not in ("claim", "report"):
+            raise ValueError("接口错误")
+        req = urllib.request.Request(
+            self.server + "/api/robot/" + op + "?shop=" + self.shop,
+            json.dumps(body).encode(),
+            {
+                "Authorization": "Bearer " + self.secret,
+                "Content-Type": "application/json",
+            },
+        )
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            store.NoRedirect(),
+            urllib.request.HTTPSHandler(context=self.ctx),
+        )
+        try:
+            with opener.open(req, timeout=15) as res:
+                result = json.load(res)
+            if not isinstance(result, dict):
+                raise ValueError("服务响应异常")
+            return result
+        except urllib.error.HTTPError as e:
+            with e:
+                if e.code == 403:
+                    raise Pairing(
+                        "配对码 "
+                        + self.device[:8].upper()
+                        + " · 请在 I7 局域网盘点电脑中核对并允许"
+                    ) from None
+                if e.code == 409:
+                    reason = json.loads(e.read(4096)).get("error", "任务冲突")
+                    if reason in ("任务忙，请稍后重试", "后台正在处理其他申请"):
+                        raise Busy(reason) from None
+                    raise Conflict(reason) from None
+                if e.code >= 500:
+                    raise OSError("服务 HTTP " + str(e.code)) from None
+                raise RuntimeError("服务 HTTP " + str(e.code)) from None
+
+    def probe(self):
+        data = self.call("claim", dict(worker=NAME, probe=True))
+        if data.get("shop") != self.shop or data.get("task") is not None:
+            raise ValueError("店铺核验失败")
+        return data
+
+
+def validate(t):
+    if (
+        not isinstance(t, dict)
+        or t.get("site") != "amazon.fr"
+        or not store.ASIN.fullmatch(str(t.get("asin", "")))
+        or type(t.get("id")) != int
+        or t["id"] <= 0
+        or not re.fullmatch("[a-f0-9]{48}", str(t.get("lease", "")))
+        or type(t.get("seconds")) != int
+        or t["seconds"] < 30
+        or type(t.get("deliveryDays")) != int
+        or not 1 <= t["deliveryDays"] <= 60
+    ):
+        raise ValueError("正式任务格式异常，暂停领取")
+
+
+async def report(client, t, r, deadline, on_retry=None):
+    if r.get("asin") != t["asin"] or r.get("result") not in (
+        "ok",
+        "empty",
+        "late",
+        "error",
+    ):
+        raise ValueError("商品或判定无效")
+    if r["result"] == "ok" and (r.get("shipper") != "Amazon" or not r.get("price")):
+        raise ValueError("缺少合格报价依据")
+    body = {
+        k: r[k]
+        for k in (
+            "asin",
+            "result",
+            "price",
+            "note",
+            "title",
+            "image",
+            "shipper",
+            "thirdParty",
+            "referencePrice",
+            "url",
+            "observed",
+            "pageMissing",
+            "selectedAsin",
+            "mediaAsin",
+            "asinRedirect",
+            "operatorIssue",
+        )
+        if k in r
+    }
+    body.update(id=t["id"], lease=t["lease"])
+    for attempt in range(len(REPORT_RETRIES) + 1):
+        if time.monotonic() >= deadline:
+            raise Conflict("已超过回传安全时间")
+        try:
+            reply = await asyncio.to_thread(client.call, "report", body)
+            if reply.get("duplicate") is True:
+                return "重复回执已确认"
+            if reply.get("state") == "done":
+                return "已回传" + (" · 重采待确认" if reply.get("recheck") else "")
+            if r["result"] == "error" and reply.get("state") in ("pending", "failed"):
+                return "已退回队列" if reply["state"] == "pending" else "已记录失败"
+            raise RuntimeError("回传结果未确认")
+        except OSError as exc:
+            if attempt == len(REPORT_RETRIES) or not retryable(exc):
+                raise
+            delay = REPORT_RETRIES[attempt]
+            if time.monotonic() + delay + 15 >= deadline:
+                raise Conflict("回传剩余时间不足，取消重试") from exc
+            if on_retry:
+                on_retry(f"回传失败 · {delay} 秒后重试 {attempt + 1}/{len(REPORT_RETRIES)}")
+            await asyncio.sleep(delay)
+
+
+def create(db, shop, cfg, limit=0):
+    if shop not in ("CD1", "CD2") or not 0 <= limit <= 10000:
+        raise ValueError("参数错误")
+    cfg = dict(cfg, light=False, live=True, shop=shop, limit=limit)
+    with db.conn as c:
+        return c.execute(
+            "INSERT INTO job(created,name,cfg) VALUES(?,?,?)",
+            (store.now(), shop + " 正式盘点", store.dump(cfg)),
+        ).lastrowid
+
+
+async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
+    cfg = db.config(j)
+    gate = asyncio.Lock()
+    # None means the new tab has not yet passed the first page guard.
+    readers = {}
+
+    def can_open():
+        now = time.monotonic()
+        return len(readers) < read_limit(speed.rate, cfg["slots"]) and all(
+            stamp is not None and now - stamp < SLOW_PAGE for stamp in readers.values()
+        )
+
+    async def open_product(i, page, asin, days):
+        opened = time.monotonic()
+        pace.next = max(pace.next, opened + pace.interval)
+        def ready():
+            readers[i] = opened
+        if read is lab.one:
+            return await read(page, asin, days, True, on_ready=ready)
+        ready()
+        return await read(page, asin, days, True)
+
+    claimed = done = errors = gaps = read_errors = claim_failures = 0
+    halt = ""
+
+    def log(s):
+        db.log(j, s)
+        emit("log", s)
+
+    speed = AdaptiveRate(cfg, log)
+    pace = speed.pace
+    pause_generation = ctl.pause.generation
+
+    def stop(s):
+        nonlocal halt
+        ctl.stop.set()
+        if not halt:
+            halt = s
+            emit("status", s)
+            log(s)
+
+    def backoff(reason):
+        speed.fault(reason)
+        if speed.faults > len(BACKOFF):
+            stop("未恢复期间异常达到 5 次，停止领取并等待人工检查")
+        else:
+            emit("cooldown", (reason, pace.next))
+
+    async def lane(i):
+        nonlocal claimed, done, errors, gaps, read_errors, pause_generation, claim_failures
+        page = None
+        try:
+            while not ctl.stop.is_set():
+                if hasattr(ctx, "browser") and not ctx.browser.is_connected():
+                    stop("Chrome 已关闭，已停止领取")
+                    return
+                emit("slot", (i, "", "等待领取"))
+                async with gate:
+                    if cfg["limit"] and claimed >= cfg["limit"]:
+                        return
+                    if not await pace.enter(ctl, can_open):
+                        return
+                    started = time.monotonic()
+                    if pause_generation != ctl.pause.generation:
+                        pause_generation = ctl.pause.generation
+                        speed.interrupt()
+                    attempt_generation = speed.generation
+                    try:
+                        ans = await asyncio.to_thread(
+                            client.call,
+                            "claim",
+                            dict(
+                                worker=NAME,
+                                checksShipper="amazon-exact",
+                                watchMode="持续盘点" if not cfg["limit"] else "跑完退出",
+                            ),
+                        )
+                    except OSError as exc:
+                        if not (isinstance(exc, Busy) or connection_failed(exc)):
+                            stop("领取结果不明，已停止领取，等待 CD 回收可能已派发的任务 · " + runner.short(exc))
+                            return
+                        claim_failures += 1
+                        if claim_failures > 3:
+                            stop("CD 领取重试 3 次仍未成功，已停止领取")
+                            return
+                        backoff(f"CD 忙或连接未建立 · 领取重试 {claim_failures}/3")
+                        continue
+                    claim_failures = 0
+                    t = ans["task"]
+                    if t is None:
+                        if cfg["limit"]:
+                            return
+                        speed.idle()
+                        emit(
+                            "status",
+                            "店铺限单 · 等待恢复"
+                            if ans.get("paused")
+                            else "已连接 · 等待 CD 派发任务",
+                        )
+                        pace.next = max(pace.next, time.monotonic() + (45 if ans.get("paused") else 8))
+                        continue
+                    validate(t)
+                    claimed += 1
+                    readers[i] = None
+                a = t["asin"]
+                emit("slot", (i, a, "盘点中"))
+                emit(
+                    "status", f"{client.shop} · 已领取 {claimed} 件 · 动态目标 {speed.rate} 件/分"
+                )
+                deadline = started + t["seconds"] - 4
+                attention = False
+                try:
+                    page = await asyncio.wait_for(ctx.new_page(), 20)
+                    r = await asyncio.wait_for(
+                        open_product(i, page, a, t["deliveryDays"]),
+                        min(65, max(1, deadline - time.monotonic() - 15)),
+                    )
+                    if r.get("asin") != a:
+                        raise lab.Halt("商品编号不匹配")
+                    if r.get("result") == "error":
+                        read_errors += 1
+                        if read_errors >= 3:
+                            read_errors = 0
+                            pace.next = max(pace.next, time.monotonic() + 300)
+                            log("连续三次读取异常，暂停新领取 5 分钟")
+                            emit("status", "连续三次读取异常，暂停新领取 5 分钟")
+                    else:
+                        read_errors = 0
+                except Exception as exc:
+                    reason = runner.short(exc)
+                    if isinstance(exc, lab.TransportFailure):
+                        read_errors += 1
+                        if read_errors >= 3:
+                            pace.next = max(pace.next, time.monotonic() + 300)
+                            read_errors = 0
+                        log(f"{a} · {reason} · 按读取异常回传，交由 CD 安排重试")
+                    elif (
+                        isinstance(exc, lab.Halt)
+                        and getattr(ctl, "interactive", False)
+                        and any(word in reason for word in ("登录", "验证页", "邮编"))
+                        and page
+                        and not page.is_closed()
+                    ):
+                        attention = True
+                        ctl.pause.set()
+                        emit(
+                            "attention",
+                            a
+                            + " · "
+                            + reason
+                            + "。请检查 Chrome 页面，处理后点继续，或停止。",
+                        )
+                    else:
+                        stop("保护暂停 · " + a + " · " + reason)
+                    r = dict(
+                        asin=a,
+                        result="error",
+                        label="读取异常",
+                        operatorIssue=True,
+                        note="Python 读取异常 · " + reason,
+                    )
+                uncertain = (
+                    r.get("label") == "待复核"
+                    and r.get("note", "").startswith("缺项清零")
+                    and not r["note"].startswith(
+                        (
+                            "缺项清零 · 无主报价 · 仅显示其他购买选项",
+                            "缺项清零 · 未确认新品报价，已排除二手或订阅选项",
+                        )
+                    )
+                )
+                gaps = gaps + 1 if uncertain else 0
+                if uncertain or r.get("result") == "error":
+                    backoff("关键字段缺失" if uncertain else "读取异常")
+                if gaps >= 3:
+                    stop("连续三件关键字段缺失，已暂停领取")
+                opened = readers.pop(i, None)
+                if speed.rate <= 10 or (opened is not None and time.monotonic() - opened >= SLOW_PAGE):
+                    pace.next = max(pace.next, time.monotonic() + min(3, pace.interval / 4))
+                emit("slot", (i, a, "回传中"))
+                try:
+                    ack = await report(client, t, r, deadline, backoff)
+                except Conflict as e:
+                    backoff("回传冲突")
+                    ack = "未写入 · " + runner.short(e)
+                    r = dict(r, result="error", label="回传冲突")
+                    errors += 1
+                    if errors >= 3:
+                        stop("连续回传冲突，已停止领取")
+                except Exception as e:
+                    ack = "未确认 · " + runner.short(e)
+                    r = dict(r, result="error", label="回传异常")
+                    stop(ack)
+                else:
+                    errors = 0
+                    if (not uncertain and r["result"] != "error"
+                            and attempt_generation == speed.generation
+                            and not ctl.pause.is_set() and pause_generation == ctl.pause.generation):
+                        speed.success(time.monotonic() - started)
+                r = {k: v for k, v in r.items() if k not in ("lease", "id")}
+                r.update(
+                    slot=i + 1,
+                    time=store.now(),
+                    days=t["deliveryDays"],
+                    sec=round(time.monotonic() - started, 2),
+                    ack=ack,
+                    task=t["id"],
+                    note=f"#{t['id']} · {ack} · {r.get('readPath', '读取异常')} · "
+                    + r.get("note", ""),
+                )
+                key = f"{a}#{t['id']}"
+                with db.conn as c:
+                    c.execute(
+                        "INSERT OR REPLACE INTO item VALUES(?,?,?,?)",
+                        (j, key, "{}", store.dump(r)),
+                    )
+                done += int(r["result"] != "error")
+                emit("row", (key, r))
+                while attention and ctl.pause.is_set() and not ctl.stop.is_set():
+                    if not ctx.browser.is_connected():
+                        stop("Chrome 已关闭")
+                        break
+                    await asyncio.sleep(0.2)
+                if page and not page.is_closed():
+                    await page.close()
+                page = None
+                if r["result"] == "error" or "重采" in ack:
+                    log(a + " " + r["note"])
+        except Exception as exc:
+            stop("正式盘点暂停 · " + runner.short(exc))
+        finally:
+            readers.pop(i, None)
+            emit("slot", (i, "", "空闲"))
+
+    await asyncio.gather(
+        *(lane(i) for i in range(min(cfg["slots"], cfg["limit"] or cfg["slots"])))
+    )
+    return (
+        halt or ("已停止" if ctl.stop.is_set() else "本轮结束")
+    ) + f" · 领取 {claimed} 件 · 有效回传 {done} 件"
+
+
+async def execute(j, ctl, emit, path=None):
+    db = store.History(path)
+    try:
+        cfg = db.config(j)
+        if (
+            not cfg.get("live")
+            or not 1 <= cfg["slots"] <= 6
+            or not 1 <= cfg["rpm"] <= MAX_RPM
+        ):
+            raise ValueError(f"正式盘点上限 6 路、{MAX_RPM} 件/分")
+        client = Client(cfg["shop"])
+        for attempt in range(4):
+            if ctl.stop.is_set():
+                return "已停止"
+            try:
+                await asyncio.to_thread(client.probe)
+                break
+            except OSError as exc:
+                if attempt == 3 or not retryable(exc):
+                    raise
+                delay = BACKOFF[attempt]
+                notice = f"CD 连接检查失败 · {delay} 秒后重试 {attempt+1}/3"
+                db.log(j, notice)
+                emit("status", notice)
+                if await asyncio.to_thread(ctl.stop.wait, delay):
+                    return "已停止"
+        tmp = store.ROOT / "runtime"
+        tmp.mkdir(exist_ok=True)
+        os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
+        async with lab.async_playwright() as pw:
+            ctx = await lab.launch(pw, persistent=True)
+            try:
+                first = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                postal = await asyncio.wait_for(lab.locate(first), 70)
+                await first.goto("about:blank")
+                emit("log", f"盘点 Chrome · 邮编{postal} 93120 · 卖家精灵{lab.seller_status()} · {NAME}")
+                msg = await pump(db, j, ctl, emit, ctx, client)
+            finally:
+                if ctx.browser.is_connected():
+                    await ctx.close()
+    except Exception as e:
+        msg = "未继续领取 · " + runner.short(e)
+    finally:
+        db.log(j, locals().get("msg", "盘点已结束"))
+        db.conn.close()
+    return msg

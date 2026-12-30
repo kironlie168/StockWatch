@@ -1,0 +1,24 @@
+# Only ship the desktop client and its tests. This folder also contains local
+# profiles, database files, private reports and one-off experiments.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/使用说明.md
+!/requirements.txt
+!/setup.cmd
+!/start.cmd
+!/desk.py
+!/lab.py
+!/live.py
+!/store.py
+!/runner.py
+!/amazon_fr.py
+!/france.py
+!/check.py
+!/sync_rules.py
+!/test_cd_rules.py
+!/test_desk.py
+!/test_environment.py
+!/test_guard.py
+!/test_live.py

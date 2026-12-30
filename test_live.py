@@ -1,0 +1,351 @@
+import unittest, asyncio, time
+from unittest.mock import patch
+import live, runner, store, lab
+from test_desk import Ctx, cfg, fake
+
+
+class Fake:
+    shop = "CD1"
+
+    def __init__(self):
+        self.claimed = 0
+        self.receipts = []
+
+    def call(self, op, body):
+        if op == "claim":
+            assert body["checksShipper"] == "amazon-exact"
+            self.claimed += 1
+            return dict(
+                task=dict(
+                    site="amazon.fr",
+                    id=self.claimed,
+                    asin="B000000001",
+                    lease=f"{self.claimed:048x}",
+                    seconds=120,
+                    deliveryDays=4,
+                )
+            )
+        self.receipts.append(body)
+        return {"state": "pending" if body["result"] == "error" else "done"}
+
+
+class RateTests(unittest.TestCase):
+    def setUp(self):
+        clock = patch("live.time.monotonic", return_value=1000)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.speed = live.AdaptiveRate(dict(slots=6, rpm=6), lambda s: None)
+
+    def window(self, seconds=4.95):
+        self.clock.return_value += 16
+        for _ in range(12):
+            self.speed.success(seconds)
+        return self.speed.rate
+
+    def test_ramp_and_slow_pages(self):
+        self.assertEqual(self.speed.rate, 4)
+        self.assertEqual([self.window() for _ in range(7)], [5,6,6,6,6,6,6])
+        self.assertEqual(self.window(40), 4)
+        self.assertTrue(self.speed.recovering)
+        self.assertEqual(self.window(40), 1)
+        self.assertAlmostEqual(self.speed.pace.interval, 60 / 1)
+
+    def test_preset_limits(self):
+        for cap, start in [(6,4), (10,8), (15,12), (20,16), (2,2)]:
+            self.speed = live.AdaptiveRate(dict(slots=2, rpm=cap), lambda s:None)
+            self.assertEqual(self.speed.rate, start)
+            for _ in range(6):
+                self.window(3)
+            self.assertEqual(self.speed.rate, cap)
+            self.assertEqual(live.read_limit(cap, 1), 1)
+            self.assertEqual(live.read_limit(cap, 6), 2 if cap > 10 else 1)
+            self.speed.fault("模拟断网")
+            self.assertEqual(live.read_limit(self.speed.rate, 6), 1)
+
+    def test_backoff_steps_and_recovery(self):
+        for delay in [30, 60, 120, 300]:
+            self.speed.fault("网络故障")
+            self.assertEqual(self.speed.pace.next, self.clock.return_value + delay)
+            self.clock.return_value += delay
+        for _ in range(6):
+            self.speed.success(5)
+            self.clock.return_value += 60
+        self.assertFalse(self.speed.recovering)
+        self.assertEqual(self.speed.faults, 0)
+
+    def test_fault_and_recovery(self):
+        self.window()
+        self.speed.pace.next = 1316
+        self.speed.fault("读取异常")
+        self.assertEqual(self.speed.pace.next, 1316)
+        self.assertEqual([self.window() for _ in range(19)], [2]*19)
+        self.clock.return_value += 11
+        self.speed.success(5)
+        self.assertEqual(self.speed.rate, 2)
+        self.clock.return_value += 1
+        self.speed.success(5)
+        self.assertEqual(self.speed.rate, 3)
+        self.assertEqual(self.window(), 4)
+        self.assertGreaterEqual(self.speed.pace.next, 1316)
+
+    def test_waiting_and_interruptions_do_not_count(self):
+        self.speed.fault("读取异常")
+        self.clock.return_value += 600
+        self.assertEqual(self.window(), 2)
+        for reset in [self.speed.idle, self.speed.interrupt,
+                      lambda: self.speed.fault("回传冲突")]:
+            for _ in range(13):
+                self.window()
+            self.assertTrue(self.speed.recovering)
+            reset()
+            rate = self.speed.rate
+            for _ in range(4):
+                self.assertEqual(self.window(), rate)
+            self.assertTrue(self.speed.recovering)
+        self.clock.return_value += 600
+        self.assertEqual(self.window(), 1)
+        self.assertTrue(self.speed.recovering)
+
+    def test_limits_and_idle(self):
+        for _ in range(10):
+            self.window(2)
+        self.assertEqual(self.speed.rate, 6)
+        self.speed.idle()
+        self.assertEqual(self.speed.rate, 4)
+        self.speed = live.AdaptiveRate(dict(slots=6, rpm=4), lambda s: None)
+        self.speed.fault("异常")
+        self.assertEqual(self.window(), 2)
+
+
+class Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.c = Fake()
+        self.db = store.History(":memory:")
+        self.ctl = runner.Control()
+        self.pace = runner.Pace(4)
+        self.pace.interval = 0.001
+
+    def tearDown(self):
+        self.db.conn.close()
+
+    async def run_live(self, read, n=9, rpm=6):
+        j = live.create(self.db, "CD1", dict(cfg, slots=6, rpm=rpm), n)
+        with patch.object(runner, "Pace", return_value=self.pace):
+            await live.pump(
+                self.db, j, self.ctl, lambda *args: None, Ctx(), self.c, read
+            )
+        return self.db.rows(j)
+
+    async def test_delayed_first_claim_cannot_bunch_navigations(self):
+        self.pace.interval = 0.08
+        starts = []
+        call = self.c.call
+        def slow(op, body):
+            if op == "claim" and not self.c.claimed:
+                time.sleep(0.15)
+            return call(op, body)
+        self.c.call = slow
+        async def read(page, a, *args):
+            starts.append(time.monotonic())
+            return dict(fake(a), shipper="Amazon")
+        await self.run_live(read, 4)
+        self.assertEqual(len(starts), 4)
+        self.assertTrue(all(b-a >= 0.079 for a,b in zip(starts, starts[1:])))
+
+    async def test_shared(self):
+        async def read(page, a, d, detail):
+            assert d == 4
+            await asyncio.sleep(0.025)
+            return dict(
+                fake(a),
+                lease="offline",
+                id=0,
+                shipper="Amazon",
+                title="Test",
+                image="https://m.media-amazon.com/images/I/example.jpg",
+            )
+
+        rows = await self.run_live(read)
+        self.assertEqual(len(rows), 9)
+        self.assertTrue(
+            all(
+                x.get("title") == "Test" and x.get("image", "").endswith("example.jpg")
+                for x in self.c.receipts
+            )
+        )
+        self.assertEqual({r["id"] for r in self.c.receipts}, set(range(1, 10)))
+        self.assertTrue(all(r["lease"] == f"{r['id']:048x}" for r in self.c.receipts))
+        self.assertTrue(all("lease" not in r for a, b, r in rows))
+
+    async def test_slow_read_holds_all_lanes(self):
+        active = 0
+        peak = 0
+        async def read(page, a, *args):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.03)
+            active -= 1
+            return dict(fake(a), shipper="Amazon")
+        rows = await self.run_live(read, 6)
+        self.assertEqual((peak, len(rows)), (1, 6))
+        self.assertGreater(len({r["slot"] for _, _, r in rows}), 1)
+
+    async def test_high_gear_caps_overlapping_reads(self):
+        peak = active = 0
+        async def read(page, a, *args):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(.04)
+            active -= 1
+            return dict(fake(a), shipper="Amazon")
+        self.assertEqual(len(await self.run_live(read, 6, rpm=20)), 6)
+        self.assertEqual(peak, 2)
+
+    async def test_high_gear_waits_for_initial_guard(self):
+        async def guarded(page, a, *args, on_ready):
+            await asyncio.sleep(.03)
+            raise lab.Halt("HTTP 429")
+        with patch.object(lab, "one", guarded):
+            await self.run_live(guarded, 6, rpm=20)
+        self.assertEqual(self.c.claimed, 1)
+        self.assertTrue(self.ctl.stop.is_set())
+
+    async def test_no_replay_after_unknown_claim(self):
+        from unittest.mock import Mock
+        self.c.call = Mock(side_effect=TimeoutError("timeout"))
+        await self.run_live(None, 3)
+        self.assertEqual(self.c.call.call_count, 1)
+        self.assertTrue(self.ctl.stop.is_set())
+
+    async def test_transient_claim_does_not_burst(self):
+        call = self.c.call
+        count = 0
+        def flaky(op, body):
+            nonlocal count
+            if op == "claim":
+                count += 1
+                if count == 1:
+                    raise live.Busy("忙")
+            return call(op, body)
+        self.c.call = flaky
+        async def read(page, a, *args):
+            return dict(fake(a), shipper="Amazon")
+        run = asyncio.create_task(self.run_live(read, 1))
+        for _ in range(100):
+            if self.pace.next > time.monotonic()+25:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(count, 1)
+        self.assertGreater(self.pace.next, time.monotonic()+25)
+        self.pace.next = 0
+        self.assertEqual(len(await asyncio.wait_for(run, 2)), 1)
+        self.assertEqual(count, 2)
+
+    async def test_connection_error_never_reports_zero(self):
+        async def read(*args):
+            raise lab.TransportFailure("网络断开")
+        await self.run_live(read, 1)
+        self.assertEqual(self.c.receipts[0]["result"], "error")
+        self.assertTrue(self.c.receipts[0]["operatorIssue"])
+        self.assertFalse(self.ctl.stop.is_set())
+        self.assertGreater(self.pace.next, time.monotonic() + 25)
+
+    async def test_throttle_stops_all_lanes(self):
+        async def read(*args):
+            raise lab.Halt("HTTP 429，已停止访问")
+        await self.run_live(read, 6)
+        self.assertTrue(self.ctl.stop.is_set())
+        self.assertEqual(self.c.claimed, 1)
+        self.assertEqual(self.c.receipts[0]["result"], "error")
+
+    async def test_report_deadline_and_backoff(self):
+        from unittest.mock import Mock, AsyncMock, call
+        self.c.call = Mock(side_effect=[OSError(),OSError(),OSError(),dict(state="done")])
+        t = dict(asin="B000000001", id=1, lease="d"*48)
+        r = dict(fake(t["asin"]), shipper="Amazon")
+        with patch("live.asyncio.sleep", new=AsyncMock()) as sleep:
+            await live.report(self.c,t,r,time.monotonic()+100)
+            self.assertEqual(sleep.await_args_list,[call(2),call(4),call(8)])
+            self.c.call = Mock(side_effect=OSError())
+            with self.assertRaises(live.Conflict):
+                await live.report(self.c,t,r,time.monotonic()+10)
+            self.assertEqual(self.c.call.call_count,1)
+
+    async def test_block(self):
+        async def read(*args):
+            raise lab.Halt("登录页")
+
+        await self.run_live(read, 1)
+        self.assertTrue(self.ctl.stop.is_set())
+        self.assertTrue(self.c.receipts[0]["operatorIssue"])
+        self.assertEqual(self.c.receipts[0]["result"], "error")
+
+    async def test_gap_slows_but_empty_does_not(self):
+        async def read(page, a, *args):
+            return dict(fake(a), result="empty", label="待复核", note="缺项清零 · 库存未获取")
+        await self.run_live(read, 1)
+        self.assertAlmostEqual(self.pace.interval, 60 / 2)
+        async def empty(page, a, *args):
+            return dict(fake(a), result="empty", label="缺货", note="明确缺货")
+        self.pace.next = 0
+        self.pace.interval = 60 / 4
+        await self.run_live(empty, 1)
+        self.assertAlmostEqual(self.pace.interval, 60 / 4)
+
+    async def test_retry_reduces_claim_rate(self):
+        call = self.c.call
+        failed = False
+        def flaky(op, body):
+            nonlocal failed
+            if op == "report" and not failed:
+                failed = True
+                raise OSError("offline")
+            return call(op, body)
+        self.c.call = flaky
+        async def read(page, a, *args):
+            return dict(fake(a), shipper="Amazon")
+        await self.run_live(read, 1)
+        self.assertAlmostEqual(self.pace.interval, 60 / 2)
+        self.assertEqual(len(self.c.receipts), 1)
+
+    async def test_pause_keeps_page_until_operator_returns(self):
+        async def read(*args):
+            raise lab.Halt("登录页")
+
+        self.ctl.interactive = True
+        task = asyncio.create_task(self.run_live(read, 1))
+        for _ in range(100):
+            if self.c.receipts:
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(self.ctl.pause.is_set())
+        self.assertEqual(self.c.receipts[0]["result"], "error")
+        self.ctl.pause.clear()
+        self.assertEqual(len(await asyncio.wait_for(task, 2)), 1)
+
+    async def test_paused(self):
+        self.c.call = lambda *a: dict(task=None, paused=True)
+        self.assertFalse(await self.run_live(None, 1))
+
+    async def test_duplicate(self):
+        t = dict(id=2, lease="d" * 48, asin="B000000001")
+        self.c.call = lambda *a: dict(duplicate=True)
+        r = dict(fake(t["asin"]), shipper="Amazon")
+        self.assertIn("重复", await live.report(self.c, t, r, time.monotonic() + 50))
+        with self.assertRaises(live.Conflict):
+            await live.report(self.c, t, r, 0)
+        with self.assertRaises(ValueError):
+            await live.report(
+                self.c, t, dict(r, shipper="Unknown"), time.monotonic() + 50
+            )
+
+    async def test_drain(self):
+        async def read(page, a, *args):
+            self.ctl.stop.set()
+            return dict(fake(a), shipper="Amazon")
+
+        rows = await self.run_live(read)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(self.c.receipts), 1)
