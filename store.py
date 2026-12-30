@@ -6,7 +6,11 @@ from datetime import datetime
 from decimal import Decimal
 from ipaddress import IPv4Address
 
-ROOT = Path(__file__).resolve().parent
+import os, sys
+
+# One-file builds unpack into a temporary directory. Keep state outside it.
+ROOT = (Path(os.environ["LOCALAPPDATA"]) / "StockWatch"
+        if getattr(sys, "frozen", False) else Path(__file__).resolve().parent)
 DATA = ROOT / "data"
 OUT = ROOT / "reports"
 ASIN = re.compile("[A-Z0-9]{10}")

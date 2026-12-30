@@ -21,3 +21,6 @@
 !/test_environment.py
 !/test_guard.py
 !/test_live.py
+!/preferences.py
+!/build_exe.py
+!/test_preferences.py

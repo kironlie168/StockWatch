@@ -3,7 +3,7 @@ from pathlib import Path
 
 # Start directly with the base interpreter on Windows. The uv redirector
 # causes sandboxed Chrome to exit before its first tab on this PC.
-if sys.platform == "win32" and sys.prefix == sys.base_prefix:
+if not getattr(sys, "frozen", False) and sys.platform == "win32" and sys.prefix == sys.base_prefix:
     import site
     site.addsitedir(str(Path(__file__).resolve().parent / ".venv/Lib/site-packages"))
 from PySide6.QtWidgets import (
@@ -38,17 +38,46 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QTimer, QLockFile, QEvent, QUrl
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QPen, QColor, QDesktopServices
 import psutil
+import preferences
 import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
+VERSION = "3.0.0"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
-QFrame#panel,QFrame#panel QLabel,QFrame#panel QWidget#plain {background:white;border-radius:9px}
+QFrame#panel, QWidget#sheet {background:white;border:1px solid #dae4ed;border-radius:10px}
+QFrame#panel QLabel, QWidget#plain,QWidget#sheet QLabel,QCheckBox{background:transparent;border:0}
+QFrame#nav {background:#122b46;border-radius:11px}
+QFrame#nav QLabel {background:transparent;color:#c0d3e6}
+QFrame#nav QLabel#brand {color:white;font-size:20px}
+QFrame#nav QPushButton {color:#f2f8ff;background:#203f60;border:1px solid #385370;padding:7px 13px}
+QFrame#nav QSpinBox,QComboBox{background:white;min-height:28px}
+
+
+QStackedWidget{background:white}
+QPushButton:hover{background:#305374}
+QFrame#nav QPushButton:disabled{color:#8799ae}
+QFrame#nav QLabel#badge {color:#8df4d6;background:#124d53;padding:5px 10px;border-radius:6px}
+QLabel#hint, QWidget#sheet QLabel#hint {color:#245689;background:#eef6ff;border-radius:6px;padding:10px}
+QLabel#warn,QFrame#panel QLabel#warn {color:#ad5312;font-weight:600}
+QFrame#panel QLabel#good {color:#00816e;font-weight:700;font-size:22px}
+QFrame#panel QLabel#attention {color:#b2540d;font-weight:700;font-size:22px}
+QFrame#panel QLabel#section {font-size:14px;font-weight:600;color:#173958}
+QLabel#foot {background:white;padding:8px 12px;border-radius:7px;color:#405f7f}
+QTableWidget{alternate-background-color:#f7fafd}
+QTableWidget::item{padding:4px;border-bottom:1px solid #eef2f6}
+QTabBar::tab:hover{background:#e6f0fb}
+QComboBox QAbstractItemView{background:white;selection-background-color:#dceaff;selection-color:#154880}
+QToolTip{background:#193955;color:white;padding:5px}
 QLabel#brand{font-size:21px;font-weight:700}
 QLabel#muted{color:#61758b;font-size:12px}
 QLabel#big{font-size:22px;color:#124264;font-weight:700}
 QLabel#badge{background:#d6f3ed;color:#006958;padding:5px 10px;border-radius:6px;font-weight:600}
-QPushButton,QSpinBox,QLineEdit,QComboBox{background:white;border:1px solid #cedce8;border-radius:6px;padding:6px 11px}
+QPushButton,QLineEdit{background:white;border:1px solid #cedce8;border-radius:6px;padding:6px 11px}
+QSpinBox,QComboBox{background:white;min-height:28px}
+
+
+QStackedWidget{background:white}
 QPushButton:hover{background:#ecf6ff;border-color:#76a0d8}
 QPushButton#go{background:#185bc6;color:white;border-color:#185bc6;font-weight:600}
 QPushButton#go:hover{background:#09489d}
@@ -132,6 +161,8 @@ def table(headers, widths):
     t.verticalHeader().hide()
     t.verticalHeader().setDefaultSectionSize(37)
     t.setShowGrid(False)
+    t.setAlternatingRowColors(True)
+    t.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     for i, w in enumerate(widths):
         t.setColumnWidth(i, w)
     t.horizontalHeader().setSectionResizeMode(len(headers) - 1, QHeaderView.Stretch)
@@ -163,13 +194,15 @@ def autostart(on=None):
     ) as k:
         key = "AmazonCheckDesk"
         if on:
-            exe = Path(sys._base_executable).with_name("pythonw.exe")
+            exe = Path(sys.executable).with_name("pythonw.exe")
+            command = (f'"{sys.executable}" --tray' if getattr(sys, "frozen", False)
+                       else f'"{exe}" -s -B -X utf8 "{ROOT / "desk.py"}" --tray')
             winreg.SetValueEx(
                 k,
                 key,
                 0,
                 winreg.REG_SZ,
-                f'"{exe}" -s -B -X utf8 "{ROOT / "desk.py"}" --tray',
+                command,
             )
         elif on is False:
             try:
@@ -177,12 +210,35 @@ def autostart(on=None):
             except FileNotFoundError:
                 pass
         try:
-            return str(ROOT) in winreg.QueryValueEx(k, key)[0]
+            return (sys.executable if getattr(sys, "frozen", False) else str(ROOT)) in winreg.QueryValueEx(k, key)[0]
         except FileNotFoundError:
             return False
 
 
 import live
+
+
+async def offline_chrome(pw):
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        ctx = await lab.launch(pw, persistent=True, profile=Path(tmp))
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await ctx.set_offline(True)
+            await page.set_content("<title>StockWatch</title><p>Chrome OK</p>")
+            if await page.title() != "StockWatch":
+                raise RuntimeError("Chrome 本地测试页未完成加载")
+        finally:
+            await ctx.close()
+
+
+async def check_driver(browser):
+    async with lab.async_playwright() as pw:
+        if pw.chromium.name != "chromium":
+            raise RuntimeError("浏览器驱动不可用")
+        if browser:
+            await offline_chrome(pw)
+    return "Chrome 启动和本地页面读取正常"
 
 
 class Window(QMainWindow):
@@ -195,33 +251,42 @@ class Window(QMainWindow):
         self.j = None
         self.rows = {}
         self.stream = queue.Queue()
-        self.setWindowTitle("亚马逊盘点")
-        self.resize(1190, 800)
-        self.setMinimumSize(1030, 675)
-        self.cfg = dict(slots=4, rpm=12, days=5, recycle=40, light=False)
+        self.setWindowTitle("StockWatch  ·  亚马逊盘点")
+        self.resize(min(1240, self.screen().availableGeometry().width()), min(820, self.screen().availableGeometry().height()-44))
+        self.setMinimumSize(990, 630)
         self.settings = DATA / "settings.json"
-        if self.settings.exists():
-            self.cfg.update(json.loads(self.settings.read_text("utf8")))
-        self.cfg["light"] = False
+        self.cfg, settings_error = preferences.read_settings(self.settings)
         root = QWidget()
         self.setCentralWidget(root)
         v = QVBoxLayout(root)
         v.setContentsMargins(22, 16, 22, 14)
         v.setSpacing(10)
-        l = line(v)
-        label(l, "亚马逊盘点", "brand")
-        label(l, "V2.8   /   Amazon.fr   /   93120", "muted")
+        nav = QFrame()
+        nav.setObjectName("nav")
+        v.addWidget(nav)
+        l = QHBoxLayout(nav)
+        l.setContentsMargins(18, 12, 14, 12)
+        l.setSpacing(12)
+        mark = label(l, "")
+        mark.setPixmap(icon().pixmap(30, 30))
+        label(l, "StockWatch", "brand")
+        label(l, "Amazon.fr   /   93120", "muted").setToolTip("亚马逊盘点  v" + VERSION)
         self.badge = label(l, "本地测试 · 不回传", "badge")
         l.addStretch()
         self.hw = label(l, "", "muted")
         self.environment = btn(l, "盘点环境", self.show_environment)
         self.managing = False
-        self.settingsbtn = btn(l, "运行设置", self.options)
+        self.settingsbtn = btn(l, "设置", lambda: self.options())
         btn(
             l,
             "结果目录",
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(OUT))),
         )
+        heading = line(v)
+        self.activity = label(heading, "●  就绪", "section")
+        self.connection = btn(heading, "", lambda: self.options(2))
+        heading.addStretch()
+        self.caption = label(heading, "", "muted")
         cards = line(v)
         self.stats = []
         for k in (
@@ -233,7 +298,7 @@ class Window(QMainWindow):
         ):
             card = panel(cards)
             label(card, k, "muted")
-            self.stats.append(label(card, "—", "big"))
+            self.stats.append(label(card, "—", {"有效返回率":"good","异常与待复核":"attention"}.get(k, "big")))
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         v.addWidget(self.progress)
@@ -244,7 +309,7 @@ class Window(QMainWindow):
         s.setContentsMargins(15, 11, 15, 12)
         l = line(s)
         self.mode = combo(["手动测试", "运营池对照", "正式盘点"])
-        self.mode.setCurrentIndex(2)
+        self.mode.setCurrentText(self.cfg["mode"])
         l.addWidget(self.mode)
         self.conf = label(l, "", "muted")
         l.addStretch()
@@ -252,7 +317,7 @@ class Window(QMainWindow):
         self.pausebtn = btn(l, "暂停", self.pause)
         self.stopbtn = btn(l, "停止", self.stop)
         self.stack = QStackedWidget()
-        self.stack.setFixedHeight(65)
+        self.stack.setFixedHeight(68)
         s.addWidget(self.stack)
         for i in range(3):
             pg = QWidget()
@@ -272,21 +337,20 @@ class Window(QMainWindow):
             elif i == 2:
                 self.live_shop = combo(["CD1", "CD2"])
                 l.addWidget(self.live_shop)
-                self.live_slots = spin(1, 6, 2)
+                self.live_slots = spin(1, 6, self.cfg["channels"])
                 self.gear = combo([f"{name} · {rpm}" for name, rpm in live.PRESETS.items()] + ["自定义"])
                 self.live_rpm = spin(1, live.MAX_RPM, 6)
                 self.live_rpm.setToolTip("全机共享上限，修改数字可自定义。异常后连续正常盘点 5 分钟才逐步提速。")
                 self.gear.currentIndexChanged.connect(self.choose_rate)
                 self.live_rpm.valueChanged.connect(self.sync_rate)
                 self.live_slots.valueChanged.connect(self.sync_rate)
-                self.rate_path = DATA / "live-rate.txt"
-                try:
-                    previous = int(self.rate_path.read_text(encoding="ascii"))
-                    if 1 <= previous <= live.MAX_RPM:
-                        self.live_rpm.setValue(previous)
-                except (OSError, ValueError):
-                    pass
-                self.live_limit = spin(0, 10000, 0)
+                self.live_limit = spin(0, 10000, self.cfg["limit"])
+                self.live_limit.setMinimumWidth(88)
+                self.live_rpm.setMinimumWidth(66)
+                self.live_slots.setMinimumWidth(62)
+                self.gear.setMinimumWidth(115)
+                self.live_rpm.setValue(self.cfg["speed"])
+                self.live_shop.setCurrentText(self.cfg["shop"])
                 self.live_limit.setSpecialValueText("持续")
                 for title, field in [
                     ("并发", self.live_slots),
@@ -301,7 +365,8 @@ class Window(QMainWindow):
             else:
                 self.shop = combo(["CD1", "CD2"])
                 l.addWidget(self.shop)
-                self.count = spin(1, 10000, 50)
+                self.shop.setCurrentText(self.cfg["shop"])
+                self.count = spin(1, 10000, self.cfg["sample"])
                 label(l, "抽样件数")
                 l.addWidget(self.count)
                 label(
@@ -314,7 +379,8 @@ class Window(QMainWindow):
         l = line(v)
         label(l, "批次")
         self.jobs = QComboBox()
-        self.jobs.setMinimumWidth(352)
+        self.jobs.setMinimumWidth(310)
+        self.jobs.setPlaceholderText("暂无批次")
         l.addWidget(self.jobs)
         self.jobs.currentIndexChanged.connect(self.load_job)
         self.resume = btn(l, "续盘", self.resume_job)
@@ -324,7 +390,10 @@ class Window(QMainWindow):
         self.q.setPlaceholderText("查找 ASIN 或原因")
         self.q.setMaximumWidth(195)
         l.addWidget(self.q)
-        self.q.textChanged.connect(self.redraw)
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.timeout.connect(self.redraw)
+        self.q.textChanged.connect(lambda: self.search_timer.start(220))
         self.exportbtn = btn(l, "导出本批", self.export)
         self.tabs = QTabWidget()
         v.addWidget(self.tabs, 1)
@@ -354,8 +423,8 @@ class Window(QMainWindow):
         self.tabs.currentChanged.connect(self.redraw)
         self.status = label(
             v,
-            "就绪 · 选择模式后启动。双击盘点记录查看详情。",
-            "muted",
+            "就绪 · 双击盘点记录查看详情。",
+            "foot",
         )
         self.status.setWordWrap(True)
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -380,6 +449,14 @@ class Window(QMainWindow):
         self.procs = {}
         self.reload()
         self.mode_changed()
+        self.connection_state()
+        if settings_error:
+            self.status.setText(settings_error)
+
+    def connection_state(self):
+        self.configured = preferences.connected()
+        self.connection.setText("CD 已配置  ›" if self.configured else "配置 CD 连接  ›")
+        self.connection.setToolTip("仅检查本机配置。点击检查配对可验证服务器授权。")
 
     def restore(self):
         if self.isMinimized():
@@ -404,6 +481,7 @@ class Window(QMainWindow):
             and self.isMinimized()
             and hasattr(self, "tray")
             and self.tray.isVisible()
+            and self.cfg.get("tray", True)
         ):
             QTimer.singleShot(0, lambda: self.hide() if self.isMinimized() else None)
 
@@ -422,12 +500,24 @@ class Window(QMainWindow):
         self.gear.setCurrentIndex(rates.index(rpm) if rpm in rates else len(rates))
         self.gear.blockSignals(False)
         if self.mode.currentIndex() == 2:
+            self.idle_channels()
             mode = "双页交错" if live.read_limit(rpm, self.live_slots.value()) == 2 else "轮流读页"
             self.conf.setText(f"{mode} · {live.start_rate(rpm)} 件/分起步 · 最短间隔 {60/rpm:.2f} 秒")
+
+    def idle_channels(self):
+        if not self.active and hasattr(self, "slotsview"):
+            self.slotsview.setRowCount(self.live_slots.value() if self.mode.currentIndex() == 2 else self.cfg["slots"])
 
     def mode_changed(self):
         i = self.mode.currentIndex()
         self.stack.setCurrentIndex(i)
+        self.idle_channels()
+        if not self.busy:
+            self.status.setText([
+                "粘贴 ASIN 或导入 TXT、CSV、XLSX，重复商品会自动合并。测试结果只保存在本机。",
+                "先读取运营池快照，确认样本后再访问商品页。不会领取正式任务。",
+                "先检查配对。正式盘点与影刀共用队列，回传可能触发调价、补货、清零或下架。",
+            ][i])
         self.badge.setText("正式队列 · 回传 CD" if i == 2 else "本地测试 · 不回传")
         if i == 2:
             self.startbtn.setText("启动正式盘点")
@@ -439,44 +529,21 @@ class Window(QMainWindow):
             + ("店铺时效" if i else f"{self.cfg['days']} 天配送")
         )
 
-    def options(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("运行设置")
-        f = QFormLayout(dlg)
-        w = {}
-        for k, name, lo, hi in [
-            ("slots", "并发上限", 1, 8),
-            ("rpm", "本程序每分钟最多打开商品页", 1, 60),
-            ("days", "手动测试配送天数", 1, 60),
-            ("recycle", "测试模式每个页签处理件数", 5, 250),
-        ]:
-            w[k] = spin(lo, hi, self.cfg[k])
-            f.addRow(name, w[k])
-        f.addRow(
-            QLabel(
-                "使用有窗口 Chrome，正常加载图片。正式盘点每件单独打开页签，回传后关闭。"
-            )
-        )
-        startup = QCheckBox("开机登录后启动到托盘，不自动开始盘点")
-        startup.setChecked(autostart())
-        f.addRow(startup)
-        f.addRow(QLabel("新设置应用于新批次。续盘沿用原批次参数。"))
-        actions = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        actions.button(QDialogButtonBox.Save).setText("保存")
-        actions.button(QDialogButtonBox.Cancel).setText("取消")
-        actions.accepted.connect(dlg.accept)
-        actions.rejected.connect(dlg.reject)
-        f.addRow(actions)
+    def options(self, page=0):
+        current = dict(self.cfg, shop=self.live_shop.currentText(), channels=self.live_slots.value(),
+                       limit=self.live_limit.value(), speed=self.live_rpm.value(), sample=self.count.value())
+        dlg = preferences.Preferences(self, current, autostart, page)
         if dlg.exec():
-            if startup.isChecked() != autostart():
-                autostart(startup.isChecked())
-            self.cfg = dict({k: b.value() for k, b in w.items()}, light=False)
-            tmp = self.settings.with_suffix(".tmp")
-            tmp.write_text(store.dump(self.cfg), "utf8")
-            tmp.replace(self.settings)
+            self.cfg = dlg.result_cfg
+            self.live_shop.setCurrentText(self.cfg["shop"])
+            self.shop.setCurrentText(self.cfg["shop"])
+            self.count.setValue(self.cfg["sample"])
+            self.live_slots.setValue(self.cfg["channels"])
+            self.live_limit.setValue(self.cfg["limit"])
+            self.live_rpm.setValue(self.cfg["speed"])
+            self.connection_state()
             self.mode_changed()
-            if not self.j:
-                self.load_job()
+            self.status.setText("已保存设置 · 新批次使用新参数，启动模式在下次打开时生效。")
 
     def import_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -512,7 +579,7 @@ class Window(QMainWindow):
         )
         self.warn = sum(self.warning(r) for b, r in self.rows.values() if r)
         self.parameters = self.db.config(self.j) if self.j else self.cfg
-        self.slotsview.setRowCount(self.parameters["slots"])
+        self.idle_channels()
         self.slots = {}
         self.last = {}
         self.started = 0
@@ -546,7 +613,7 @@ class Window(QMainWindow):
         self.numbers()
 
     def buttons(self):
-        for w in [self.mode, self.stack, self.settingsbtn, self.startbtn, self.jobs, self.environment]:
+        for w in [self.connection, self.mode, self.stack, self.settingsbtn, self.startbtn, self.jobs, self.environment]:
             w.setEnabled(not self.busy)
         self.resume.setEnabled(not self.busy and self.done < len(self.rows))
         self.retry.setEnabled(
@@ -577,6 +644,7 @@ class Window(QMainWindow):
 
     def redraw(self):
         idx = self.tabs.currentIndex()
+        self.q.setVisible(idx in (1, 2, 3))
         if idx not in [1, 2, 3]:
             return
         t = self.views[idx - 1]
@@ -610,6 +678,7 @@ class Window(QMainWindow):
         label(layout, "卖家精灵  ·  " + lab.seller_status(), "badge")
         label(layout, "独立保存配送地区和扩展。请勿在盘点环境中登录个人账号。")
         label(layout, "检查地区只访问首页。安装扩展需在 Chrome 中确认，完成后关闭浏览器。")
+        btn(layout, "离线自检  ·  测试 Chrome 启动和本地页面读取", lambda: dlg.done(5))
         actions = line(layout)
         btn(actions, "检查地区", lambda: dlg.done(1), "go")
         btn(actions, "卖家精灵商店", lambda: dlg.done(2))
@@ -620,11 +689,11 @@ class Window(QMainWindow):
             return
         self.managing = self.busy = True
         self.buttons()
-        self.status.setText("正在检查地区…" if action == 1 else "请在盘点 Chrome 中操作，完成后关闭该窗口")
+        self.status.setText("正在检查 Chrome…" if action == 5 else "正在检查地区…" if action == 1 else "请在盘点 Chrome 中操作，完成后关闭该窗口")
 
         def work():
             try:
-                msg = asyncio.run(lab.manage_environment(action))
+                msg = asyncio.run(check_driver(True) if action == 5 else lab.manage_environment(action))
             except Exception as exc:
                 msg = "环境检查未完成 · " + runner.short(exc)
             msg += " · 卖家精灵" + lab.seller_status()
@@ -638,6 +707,9 @@ class Window(QMainWindow):
         self.thread.start()
 
     def probe(self):
+        if not preferences.connected():
+            self.options(2)
+            return
         shop = self.live_shop.currentText()
         self.busy = True
         self.buttons()
@@ -655,6 +727,9 @@ class Window(QMainWindow):
         threading.Thread(target=verify, daemon=True).start()
 
     def begin(self):
+        if self.mode.currentIndex() and not preferences.connected():
+            self.options(2)
+            return
         if self.mode.currentIndex() == 2:
             shop = self.live_shop.currentText()
             cfg = dict(
@@ -674,7 +749,8 @@ class Window(QMainWindow):
             ):
                 live.create(self.db, shop, cfg, limit)
                 try:
-                    self.rate_path.write_text(str(cfg["rpm"]), encoding="ascii")
+                    self.cfg.update(channels=cfg["slots"], speed=cfg["rpm"], limit=limit, shop=shop)
+                    preferences.save_settings(self.settings, self.cfg)
                 except OSError:
                     self.logbox.appendPlainText("本次档位生效，但未能保存到下次启动")
                 self.reload()
@@ -757,6 +833,7 @@ class Window(QMainWindow):
         self.ctl = runner.Control()
         self.ctl.interactive = True
         self.busy = self.active = True
+        self.slotsview.setRowCount(self.parameters["slots"])
         self.started = time.monotonic()
         self.session = 0
         self.rate = 0
@@ -816,6 +893,19 @@ class Window(QMainWindow):
         e.accept()
 
     def numbers(self):
+        if self.active:
+            state = ("正在停止" if self.ctl.stop.is_set() else "已暂停" if self.ctl.pause.is_set()
+                     else "退避等待" if self.cooldown else "盘点中")
+        else:
+            state = "处理中" if self.busy else "就绪"
+        self.activity.setText("●  " + state)
+        self.caption.setText((f"当前批次  #{self.j}" if self.active else f"历史批次  #{self.j}") +
+                             f"    ·    {self.parameters['slots']} 路    ·    上限 {self.parameters['rpm']} 件/分"
+                             if self.j else "尚无记录    ·    启动后自动保存进度")
+        self.q.setVisible(self.tabs.currentIndex() in (1, 2, 3))
+        if not self.j:
+            for index in (2, 3):
+                self.stats[index].setText("—")
         if self.active and self.session:
             self.rate = self.session * 60 / max(1, time.monotonic() - self.started)
         total = len(self.rows)
@@ -842,6 +932,7 @@ class Window(QMainWindow):
         else:
             self.progress.setRange(0, 100)
             self.progress.setValue(int(100 * self.done / max(total, 1)))
+        self.progress.setVisible(bool(self.j))
         if self.tabs.currentIndex() == 0:
             for i in range(self.slotsview.rowCount()):
                 a, k, t = self.slots.get(i, ("", "等待" if self.active else "空闲", 0))
@@ -908,6 +999,7 @@ class Window(QMainWindow):
             elif k == "end":
                 self.managing = False
                 self.active = self.busy = False
+                self.idle_channels()
                 self.slots.clear()
                 self.buttons()
                 self.pausebtn.setText("暂停")
@@ -928,13 +1020,41 @@ class Window(QMainWindow):
 
 
 def main():
+    ROOT.mkdir(parents=True, exist_ok=True)
     os.chdir(ROOT)
+    if getattr(sys, "frozen", False) and sys.platform == "win32":
+        # Chrome and Node must use the Windows DLL search path, not the bundle.
+        import ctypes
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    runtime = ROOT / "runtime"
+    runtime.mkdir(exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(runtime)
     DATA.mkdir(exist_ok=True)
     OUT.mkdir(exist_ok=True)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     app.setWindowIcon(icon())
+    if sys.argv[1:] in (["--self-check"], ["--check-chrome"]):
+        # No website or CD calls. Chrome checks use a disposable profile.
+        try:
+            import openpyxl
+            from zoneinfo import ZoneInfo
+            ZoneInfo("Europe/Paris")
+            asyncio.run(check_driver("--check-chrome" in sys.argv))
+            win = Window(store.History(":memory:"))
+            for index in (0, 1, 2):
+                win.mode.setCurrentIndex(index)
+                win.tick()
+            dialog = preferences.Preferences(win, win.cfg, lambda: False)
+            dialog.adjustSize()
+            dialog.reject()
+            win.close()
+            (DATA / "self-check.log").write_text("OK " + VERSION, encoding="utf8")
+            return 0
+        except Exception:
+            (DATA / "self-check.log").write_text(traceback.format_exc(), encoding="utf8")
+            return 1
     lock = QLockFile(str(DATA / "window.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(50):
@@ -965,18 +1085,10 @@ def main():
     if "--tray" not in sys.argv or not win.tray.isVisible():
         win.restore()
     if sys.argv[1:] == ["--live-cd1"]:
-
-        def launch_live():
-            live.create(
-                win.db,
-                "CD1",
-                dict(win.cfg, slots=win.live_slots.value(), rpm=min(6, win.live_rpm.value())),
-                0,
-            )
-            win.reload()
-            win.start()
-
-        QTimer.singleShot(0, launch_live)
+        win.mode.setCurrentIndex(2)
+        win.live_shop.setCurrentText("CD1")
+        win.live_rpm.setValue(min(6, win.live_rpm.value()))
+        QTimer.singleShot(0, win.begin)
     return app.exec()
 
 

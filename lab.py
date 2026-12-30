@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from playwright.async_api import async_playwright
 
-ROOT = Path(__file__).resolve().parent
+from store import ROOT
 from check import inspect_page
 
 BASE = "https://www.amazon.fr"
@@ -184,12 +184,13 @@ async def locate(p):
     return "已设置" if changed else "已沿用"
 
 
-async def launch(pw, light=False, *, persistent=False):
+async def launch(pw, light=False, *, persistent=False, profile=None):
     # Old callers may pass light=True. Always use visible Chrome and normal resource loading.
     if persistent:
-        PROFILE.mkdir(parents=True, exist_ok=True)
+        profile = profile or PROFILE
+        profile.mkdir(parents=True, exist_ok=True)
         ctx = await pw.chromium.launch_persistent_context(
-            str(PROFILE), channel="chrome", headless=False, chromium_sandbox=True,
+            str(profile), channel="chrome", headless=False, chromium_sandbox=True,
             locale="fr-FR", no_viewport=True,
             ignore_default_args=["--disable-extensions", "--disable-component-extensions-with-background-pages",
                                  "--disable-component-update", "--disable-background-networking"],
