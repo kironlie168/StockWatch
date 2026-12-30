@@ -42,7 +42,7 @@ import preferences
 import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
 QFrame#panel, QWidget#sheet {background:white;border:1px solid #dae4ed;border-radius:10px}
@@ -453,6 +453,35 @@ class Window(QMainWindow):
         if settings_error:
             self.status.setText(settings_error)
 
+    def auto_connect(self):
+        if self.busy or self.active or not self.isVisible() or QApplication.activeModalWidget():
+            return
+        if self.configured:
+            host = store.server_host()
+            if (DATA / (host + ".dpapi")).exists():
+                return
+            if not any(h == host for h, _, _ in preferences.pairing.legacy()):
+                return
+        self.busy = True
+        self.buttons()
+        self.status.setText("正在局域网查找 CD 服务器并核对证书…")
+
+        def finish(result, message):
+            self.discovery = None
+            self.busy = False
+            self.buttons()
+            if result:
+                try:
+                    reused = preferences.configure(*result)
+                    self.connection_state()
+                    if not self.settings.exists():
+                        self.mode.setCurrentIndex(2)
+                    message += " · 已沿用旧版配对" if reused else " · 请点击检查配对"
+                except (ValueError, OSError) as exc:
+                    message = "无法保存连接 · " + str(exc)[:120]
+            self.status.setText(message)
+        self.discovery = preferences.discover(self, "", finish)
+
     def connection_state(self):
         self.configured = preferences.connected()
         self.connection.setText("CD 已配置  ›" if self.configured else "配置 CD 连接  ›")
@@ -543,7 +572,7 @@ class Window(QMainWindow):
             self.live_rpm.setValue(self.cfg["speed"])
             self.connection_state()
             self.mode_changed()
-            self.status.setText("已保存设置 · 新批次使用新参数，启动模式在下次打开时生效。")
+            self.status.setText("已保存设置 · 已沿用旧版配对" if dlg.imported else "已保存设置 · 新批次使用新参数，启动模式在下次打开时生效。")
 
     def import_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -871,6 +900,8 @@ class Window(QMainWindow):
         self.status.setText("停止中 · 等待在途页面结束，进度逐件保存")
 
     def closeEvent(self, e):
+        if getattr(self, "discovery", None) is not None:
+            self.discovery.stop()
         if self.managing:
             e.ignore()
             self.status.setText("请先关闭盘点 Chrome 或等待地区检查结束")
@@ -1084,6 +1115,8 @@ def main():
     check.start(700)
     if "--tray" not in sys.argv or not win.tray.isVisible():
         win.restore()
+    if len(sys.argv) == 1:
+        QTimer.singleShot(100, win.auto_connect)
     if sys.argv[1:] == ["--live-cd1"]:
         win.mode.setCurrentIndex(2)
         win.live_shop.setCurrentText("CD1")

@@ -1,14 +1,17 @@
 """StockWatch desktop preferences. Credentials stay in Windows DPAPI."""
 import json
+import queue
+import threading
+import pairing
 import os
 import ssl
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QUrl, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
+    QInputDialog, QMessageBox, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 import live
@@ -72,12 +75,76 @@ def save_settings(path, cfg):
 
 def configure(host, cert):
     host = str(IPv4Address(host.strip()))
-    pem = Path(cert).read_bytes()
+    pem = cert if isinstance(cert, bytes) else Path(cert).read_bytes()
     if b"PRIVATE KEY" in pem or len(pem) > 1024 * 1024:
         raise ValueError("请选择服务器公开证书，不能包含私钥")
-    ssl.create_default_context(cadata=pem.decode("ascii"))
+    store.cert_context(pem)
+    if pem.count(b"BEGIN CERTIFICATE") != 1:
+        raise ValueError("仅支持单张服务器公开证书")
     write_file(store.ROOT / "i7.crt", pem)
     write_file(store.ROOT / "server.txt", host.encode("ascii"))
+    return pairing.reuse(host, pem)
+
+
+def discover(parent, address, finish):
+    """All socket operations run off the GUI thread. Only the GUI can approve a new pin."""
+    results = queue.Queue()
+    timer = QTimer(parent)
+    timer.setInterval(120)
+
+    def run(fn, *args):
+        try:
+            results.put(fn(*args))
+        except Exception as exc:
+            results.put(exc)
+
+    def submit(fn, *args):
+        threading.Thread(target=run, args=(fn, *args), daemon=True).start()
+        timer.start()
+
+    def read(host):
+        pem = pairing.fetch(host)
+        return host, pem, pairing.match(host, pem)
+
+    def check():
+        try:
+            result = results.get_nowait()
+        except queue.Empty:
+            return
+        timer.stop()
+        if isinstance(result, list):
+            host = result[0]
+            if len(result) > 1:
+                host, ok = QInputDialog.getItem(parent, "发现多台服务器", "选择 CD 服务器", result, 0, False)
+                if not ok:
+                    finish(None, "已取消选择")
+                    timer.deleteLater()
+                    return
+            submit(read, host)
+            return
+        timer.deleteLater()
+        if isinstance(result, Exception):
+            finish(None, "连接未完成 · " + str(result)[:150])
+            return
+        host, pem, known = result
+        if not known:
+            msg = QMessageBox(parent)
+            msg.setWindowTitle("首次连接 · 核对服务器指纹")
+            msg.setText(f"CD 服务器   {host}:8794\n\nSHA256\n{pairing.formatted(pem)}")
+            msg.setInformativeText("请与管理员提供的指纹逐组核对。完全一致才可继续。取消不会发送配对凭据。")
+            accept = msg.addButton("指纹一致，信任此服务器", QMessageBox.AcceptRole)
+            cancel = msg.addButton("取消", QMessageBox.RejectRole)
+            msg.setDefaultButton(cancel)
+            msg.exec()
+            if msg.clickedButton() != accept:
+                finish(None, "未信任此服务器，原配置保持不变")
+                return
+        finish((host, pem), "证书已核验" if known else "已确认指纹")
+
+    timer.timeout.connect(check)
+    submit(pairing.candidates, address)
+    return timer
+
 
 
 class Preferences(QDialog):
@@ -150,7 +217,7 @@ class Preferences(QDialog):
         field("recycle", "每个页签处理数量", unit=" 件")
         field("sample", "运营池抽样数量", unit=" 件")
 
-        form = section("CD 连接", "使用 HTTPS 连接 8794 端口。只导入管理员提供的可信证书。保存后在工作台检查配对。")
+        form = section("CD 连接", "同一局域网可自动发现 CD。首次连接请核对指纹。收不到广播时，填写 IP 后点击获取证书。")
         self.host = QLineEdit()
         self.host.setPlaceholderText("服务器 IPv4 地址")
         try:
@@ -158,14 +225,39 @@ class Preferences(QDialog):
         except ValueError:
             pass
         self.original = self.host.text()
-        form.addRow("服务器", self.host)
+        row = QHBoxLayout()
+        row.addWidget(self.host)
+        self.search = QPushButton("自动发现")
+        self.fetch = QPushButton("获取证书")
+        self.search.clicked.connect(lambda: self.find(None))
+        self.fetch.clicked.connect(lambda: self.find(self.host.text()))
+        row.addWidget(self.search)
+        row.addWidget(self.fetch)
+        form.addRow("服务器", row)
         self.cert = store.ROOT / "i7.crt"
         self.cert_changed = False
         self.certname = QLabel("已配置 i7.crt" if self.cert.exists() else "未导入")
-        pick = QPushButton("选择证书")
+        self.pin = QLabel()
+        self.pin.setObjectName("muted")
+        self.pending = None
+        self.searching = False
+        self.imported = False
+        if self.cert.exists():
+            try:
+                self.pin.setText(pairing.formatted(self.cert.read_bytes()))
+            except (OSError, ValueError):
+                self.pin.setText("证书不可读取，请重新选择")
+        pick = self.pick = QPushButton("手动导入")
         def select():
             file, _ = QFileDialog.getOpenFileName(self, "选择可信证书", "", "PEM 证书 (*.crt *.pem *.cer)")
             if file:
+                try:
+                    pin = pairing.formatted(Path(file).read_bytes())
+                except (OSError, ValueError):
+                    self.error.setText("请使用 PEM 格式的服务器公开证书")
+                    return
+                self.pending = None
+                self.pin.setText(pin)
                 self.cert = Path(file)
                 self.cert_changed = True
                 self.certname.setText(self.cert.name[:32])
@@ -174,6 +266,7 @@ class Preferences(QDialog):
         row.addWidget(self.certname)
         row.addWidget(pick)
         form.addRow("服务器证书", row)
+        form.addRow("SHA256", self.pin)
         form.addRow("设备名称", QLabel(live.NAME))
         form.addRow(QLabel("手动测试可以跳过此项。更换服务器后须重新检查配对。"))
 
@@ -209,22 +302,65 @@ class Preferences(QDialog):
         cancel = QPushButton("取消")
         cancel.clicked.connect(self.reject)
         actions.addWidget(cancel)
-        save = QPushButton("保存设置")
+        save = self.save = QPushButton("保存设置")
         save.setObjectName("go")
         save.clicked.connect(self.commit)
         actions.addWidget(save)
         self.tabs.setCurrentIndex(page)
 
+    def find(self, host):
+        if self.searching:
+            return
+        self.searching = True
+        self.pending = None
+        self.cert_changed = False
+        self.pin.clear()
+        self.certname.setText("等待核验")
+        for widget in (self.host, self.pick, self.save, self.search, self.fetch):
+            widget.setEnabled(False)
+        self.error.setText("正在查找 CD 并校验证书，请稍候…")
+
+        def finish(result, message):
+            if not self.isVisible():
+                return
+            self.searching = False
+            for widget in (self.host, self.pick, self.save, self.search, self.fetch):
+                widget.setEnabled(True)
+            self.error.setText(message)
+            self.certname.setText("未更改")
+            if result:
+                self.pending = result
+                address, pem = result
+                self.host.setText(address)
+                self.pin.setText(pairing.formatted(pem))
+                self.certname.setText("已获取 · 保存后生效")
+                self.cert_changed = True
+        self.discovery = discover(self, host, finish)
+
+    def reject(self):
+        if self.searching:
+            self.discovery.stop()
+        super().reject()
+
     def commit(self):
+        if self.searching:
+            return
         self.result_cfg = dict(light=False, tray=self.tray.isChecked())
         for key, w in self.fields.items():
             self.result_cfg[key] = w.value() if isinstance(w, QSpinBox) else w.currentText()
         try:
             if self.cert_changed or self.host.text() != self.original:
                 self.tabs.setCurrentIndex(2)
-                if not self.cert.exists():
-                    raise ValueError("请先选择服务器证书")
-                configure(self.host.text(), self.cert)
+                if self.pending:
+                    address, cert = self.pending
+                    if address != self.host.text().strip():
+                        raise ValueError("地址已变化，请重新获取证书")
+                else:
+                    if not self.cert_changed or not self.cert.exists():
+                        self.find(self.host.text())
+                        return
+                    cert = self.cert
+                self.imported = configure(self.host.text(), cert)
             if self.startup.isChecked() != self.autostart():
                 self.autostart(self.startup.isChecked())
             save_settings(self.parent().settings, self.result_cfg)

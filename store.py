@@ -83,11 +83,17 @@ def server_host():
         raise ValueError("请在程序目录的 server.txt 中填写 CD 服务器的 IPv4 地址") from exc
 
 
+def cert_context(pem):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=pem.decode('ascii'))
+    return ctx
+
+
 def server_context():
     cert = ROOT / "i7.crt"
     if not cert.is_file():
         raise ValueError("请在程序目录放置 CD 服务器的可信证书 i7.crt")
-    return ssl.create_default_context(cafile=str(cert))
+    return cert_context(cert.read_bytes())
 
 
 def snapshot(shop, count):

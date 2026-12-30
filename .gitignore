@@ -24,3 +24,6 @@
 !/preferences.py
 !/build_exe.py
 !/test_preferences.py
+!/StockWatchLan.cjs
+!/pairing.py
+!/test_pairing.py
