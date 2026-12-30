@@ -5,17 +5,25 @@ from pathlib import Path
 import lab, runner, store
 
 NAME = "Python-" + socket.gethostname()[:20] + "-FR"
-PRESETS = {"稳速": 6, "标准": 10, "快速": 15, "高速": 20}
+PRESETS = {"稳速": 10, "标准": 15, "快速": 18, "高速": 22}
+PRESET_SLOTS = (1, 2, 2, 3)
+IDLE_DELAYS = (8, 15, 30)
+PAUSED_DELAY = 45
 MAX_RPM = max(PRESETS.values())
 SLOW_PAGE = 8
 
 
 def start_rate(limit):
-    return min(limit, 4 if limit <= 6 else 8 if limit <= 10 else 12 if limit <= 15 else 16)
+    return min(limit, 4 if limit <= 6 else 8 if limit <= 10 else 12 if limit <= 15 else 16 if limit <= 20 else 20)
 
 
 def read_limit(rate, slots):
-    return 2 if rate > 10 and slots >= 2 else 1
+    return min(slots, 3 if rate >= 20 else 2 if rate > 10 else 1)
+
+
+def gear_index(rpm, slots):
+    return next((i for i, pair in enumerate(zip(PRESETS.values(), PRESET_SLOTS))
+                 if pair == (rpm, slots)), len(PRESETS))
 
 
 RECOVERY_SECONDS = 300
@@ -63,7 +71,7 @@ class AdaptiveRate:
         now = time.monotonic()
         self.interrupt()
         self.recovering = True
-        self.change(max(1, self.rate // 2), why, now)
+        self.change(min(10, max(1, self.rate // 2)), why, now)
         self.faults += 1
         seconds = BACKOFF[min(self.faults, len(BACKOFF)) - 1]
         self.pace.next = max(self.pace.next, now + seconds)
@@ -316,12 +324,16 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
         pace.next = max(pace.next, opened + pace.interval)
         def ready():
             readers[i] = opened
+            pace.notify()
         if read is lab.one:
             return await read(page, asin, days, True, on_ready=ready)
         ready()
         return await read(page, asin, days, True)
 
     claimed = done = errors = gaps = read_errors = claim_failures = 0
+    empty_polls = 0
+    waiting = False
+    drained = False
     halt = ""
 
     def log(s):
@@ -349,6 +361,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
 
     async def lane(i):
         nonlocal claimed, done, errors, gaps, read_errors, pause_generation, claim_failures
+        nonlocal empty_polls, waiting, drained
         page = None
         try:
             while not ctl.stop.is_set():
@@ -357,9 +370,12 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
                     return
                 emit("slot", (i, "", "等待领取"))
                 async with gate:
-                    if cfg["limit"] and claimed >= cfg["limit"]:
+                    if drained or (cfg["limit"] and claimed >= cfg["limit"]):
                         return
                     if not await pace.enter(ctl, can_open):
+                        return
+                    if hasattr(ctx, "browser") and not ctx.browser.is_connected():
+                        stop("Chrome 已关闭，已停止领取")
                         return
                     started = time.monotonic()
                     if pause_generation != ctl.pause.generation:
@@ -377,6 +393,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
                             ),
                         )
                     except OSError as exc:
+                        if waiting:
+                            emit("standby", None)
+                            waiting = False
+                            empty_polls = 0
                         if not (isinstance(exc, Busy) or connection_failed(exc)):
                             stop("领取结果不明，已停止领取，等待 CD 回收可能已派发的任务 · " + runner.short(exc))
                             return
@@ -390,17 +410,29 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
                     t = ans["task"]
                     if t is None:
                         if cfg["limit"]:
+                            drained = True
                             return
                         speed.idle()
-                        emit(
-                            "status",
-                            "店铺限单 · 等待恢复"
-                            if ans.get("paused")
-                            else "已连接 · 等待 CD 派发任务",
-                        )
-                        pace.next = max(pace.next, time.monotonic() + (45 if ans.get("paused") else 8))
+                        if ans.get("paused"):
+                            empty_polls = 0
+                            reason, delay = "店铺限单", PAUSED_DELAY
+                        else:
+                            delay = IDLE_DELAYS[min(empty_polls, len(IDLE_DELAYS)-1)]
+                            empty_polls += 1
+                            reason = "队列空闲"
+                        if not waiting:
+                            log(reason + " · 自动待机，保留浏览器")
+                        waiting = True
+                        pace.next = max(pace.next, time.monotonic() + delay)
+                        emit("standby", (reason, pace.next))
                         continue
                     validate(t)
+                    if waiting:
+                        waiting = False
+                        empty_polls = 0
+                        emit("standby", None)
+                        emit("status", "已领取新任务 · 继续盘点")
+                        log("已结束待机 · 继续盘点")
                     claimed += 1
                     readers[i] = None
                 a = t["asin"]
@@ -476,6 +508,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one):
                 if gaps >= 3:
                     stop("连续三件关键字段缺失，已暂停领取")
                 opened = readers.pop(i, None)
+                pace.notify()
                 if speed.rate <= 10 or (opened is not None and time.monotonic() - opened >= SLOW_PAGE):
                     pace.next = max(pace.next, time.monotonic() + min(3, pace.interval / 4))
                 emit("slot", (i, a, "回传中"))

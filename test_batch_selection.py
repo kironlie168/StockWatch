@@ -68,3 +68,11 @@ class BatchSelection(unittest.TestCase):
             self.win.reload(999)
         self.win.start()
         self.assertFalse(self.win.active)
+
+    def test_gear_changes_both_fields(self):
+        win = self.win
+        for i, (rpm, slots) in enumerate([(10, 1), (15, 2), (18, 2), (22, 3)]):
+            win.gear.setCurrentIndex(i)
+            self.assertEqual((win.live_rpm.value(), win.live_slots.value()), (rpm, slots))
+        win.live_slots.setValue(2)
+        self.assertEqual(win.gear.currentText(), "自定义")

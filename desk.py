@@ -42,7 +42,7 @@ import preferences
 import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
 QFrame#panel, QWidget#sheet {background:white;border:1px solid #dae4ed;border-radius:10px}
@@ -517,20 +517,21 @@ class Window(QMainWindow):
     def choose_rate(self, index):
         rates = list(live.PRESETS.values())
         if 0 <= index < len(rates):
+            self.live_slots.setValue(live.PRESET_SLOTS[index])
             self.live_rpm.setValue(rates[index])
+            self.sync_rate()
         else:
             self.live_rpm.setFocus()
             self.live_rpm.selectAll()
 
     def sync_rate(self):
         rpm = self.live_rpm.value()
-        rates = list(live.PRESETS.values())
         self.gear.blockSignals(True)
-        self.gear.setCurrentIndex(rates.index(rpm) if rpm in rates else len(rates))
+        self.gear.setCurrentIndex(live.gear_index(rpm, self.live_slots.value()))
         self.gear.blockSignals(False)
         if self.mode.currentIndex() == 2:
             self.idle_channels()
-            mode = "双页交错" if live.read_limit(rpm, self.live_slots.value()) == 2 else "轮流读页"
+            mode = ("轮流读页", "双页交错", "三页交错")[live.read_limit(rpm, self.live_slots.value()) - 1]
             self.conf.setText(f"{mode} · {live.start_rate(rpm)} 件/分起步 · 最短间隔 {60/rpm:.2f} 秒")
 
     def idle_channels(self):
@@ -867,6 +868,7 @@ class Window(QMainWindow):
             self.status.setText("未选中有效批次，未启动盘点。请重新选择批次。")
             return
         self.cooldown = None
+        self.standby = None
         self.ctl = runner.Control()
         self.ctl.interactive = True
         self.busy = self.active = True
@@ -934,7 +936,7 @@ class Window(QMainWindow):
     def numbers(self):
         if self.active:
             state = ("正在停止" if self.ctl.stop.is_set() else "已暂停" if self.ctl.pause.is_set()
-                     else "退避等待" if self.cooldown else "盘点中")
+                     else "退避等待" if self.cooldown else "自动待机" if self.standby and not self.slots else "盘点中")
         else:
             state = "处理中" if self.busy else "就绪"
         self.activity.setText("●  " + state)
@@ -942,9 +944,6 @@ class Window(QMainWindow):
                              f"    ·    {self.parameters['slots']} 路    ·    上限 {self.parameters['rpm']} 件/分"
                              if self.j else "尚无记录    ·    启动后自动保存进度")
         self.q.setVisible(self.tabs.currentIndex() in (1, 2, 3))
-        if not self.j:
-            for index in (2, 3):
-                self.stats[index].setText("—")
         if self.active and self.session:
             self.rate = self.session * 60 / max(1, time.monotonic() - self.started)
         total = len(self.rows)
@@ -956,7 +955,7 @@ class Window(QMainWindow):
                 f"{100 * (self.done - self.errors) / self.done:.1f}%"
                 if self.done
                 else "—",
-                f"{self.done:,} / {total:,}",
+                f"{self.done:,} / {total:,}" if self.j else "—",
                 str(self.warn),
             ],
         ):
@@ -971,10 +970,15 @@ class Window(QMainWindow):
         else:
             self.progress.setRange(0, 100)
             self.progress.setValue(int(100 * self.done / max(total, 1)))
-        self.progress.setVisible(bool(self.j))
+        self.progress.setVisible(bool(self.j) and state != "自动待机")
         if self.tabs.currentIndex() == 0:
             for i in range(self.slotsview.rowCount()):
-                a, k, t = self.slots.get(i, ("", "等待" if self.active else "空闲", 0))
+                idle = "等待" if state == "盘点中" else state if self.active else "空闲"
+                a, k, t = self.slots.get(i, ("", idle, 0))
+                old = self.slotsview.item(i, 2)
+                last = self.slotsview.item(i, 4)
+                if not a and old and last and old.text() == k and last.text() == (self.last.get(i) or "—"):
+                    continue
                 cells(
                     self.slotsview,
                     i,
@@ -1032,6 +1036,8 @@ class Window(QMainWindow):
                     self.tray.showMessage("盘点已暂停", v)
             elif k == "cooldown":
                 self.cooldown = v
+            elif k == "standby":
+                self.standby = v
             elif k == "status":
                 if not self.ctl.stop.is_set() and not self.ctl.pause.is_set():
                     self.status.setText(v)
@@ -1055,6 +1061,11 @@ class Window(QMainWindow):
             else:
                 self.cooldown = None
                 self.status.setText("退避结束 · 等待 CD 派发任务")
+        elif self.active and self.standby and not self.ctl.pause.is_set() and not self.ctl.stop.is_set():
+            why, until = self.standby
+            left = max(0, int(until - time.monotonic() + 0.999))
+            wait = f"{left} 秒后检查 CD" if left else "等待 CD 响应"
+            self.status.setText(f"{why} · {wait} · 领取到任务后自动继续")
         self.numbers()
 
 

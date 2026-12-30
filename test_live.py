@@ -51,14 +51,14 @@ class RateTests(unittest.TestCase):
         self.assertAlmostEqual(self.speed.pace.interval, 60 / 1)
 
     def test_preset_limits(self):
-        for cap, start in [(6,4), (10,8), (15,12), (20,16), (2,2)]:
+        for cap, start in [(6,4), (10,8), (15,12), (18,16), (20,16), (22,20), (2,2)]:
             self.speed = live.AdaptiveRate(dict(slots=2, rpm=cap), lambda s:None)
             self.assertEqual(self.speed.rate, start)
             for _ in range(6):
                 self.window(3)
             self.assertEqual(self.speed.rate, cap)
             self.assertEqual(live.read_limit(cap, 1), 1)
-            self.assertEqual(live.read_limit(cap, 6), 2 if cap > 10 else 1)
+            self.assertEqual(live.read_limit(cap, 6), 3 if cap >= 20 else 2 if cap > 10 else 1)
             self.speed.fault("模拟断网")
             self.assertEqual(live.read_limit(self.speed.rate, 6), 1)
 
@@ -202,6 +202,40 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             return dict(fake(a), shipper="Amazon")
         self.assertEqual(len(await self.run_live(read, 6, rpm=20)), 6)
         self.assertEqual(peak, 2)
+        peak = 0
+        self.assertEqual(len(await self.run_live(read, 6, rpm=22)), 6)
+        self.assertEqual(peak, 3)
+
+    async def test_empty_queue_shared_standby(self):
+        real = self.c.call
+        states = iter(["empty"]*4 + ["work", "empty", "paused", "stop"])
+        delays = []
+        def call(op, body):
+            if op == "report":
+                return real(op, body)
+            state = next(states)
+            if state == "work":
+                return real(op, body)
+            if state == "stop":
+                self.ctl.stop.set()
+            return dict(task=None, paused=state == "paused")
+        def emit(k, v):
+            if k == "standby" and not self.ctl.stop.is_set():
+                delays.append(round(v[1] - time.monotonic()) if v else None)
+                self.pace.next = 0  # advance only the simulated idle timer
+        async def read(page, a, *args):
+            return dict(fake(a), shipper="Amazon")
+        self.c.call = call
+        j = live.create(self.db, "CD1", dict(cfg, slots=3, rpm=22), 0)
+        with patch.object(runner, "Pace", return_value=self.pace):
+            await asyncio.wait_for(live.pump(self.db, j, self.ctl, emit, Ctx(), self.c, read), 3)
+        self.assertEqual(delays, [8,15,30,30,None,8,45])
+        self.assertEqual(len(self.c.receipts), 1)
+
+    async def test_fixed_limit_drains_once(self):
+        with patch.object(self.c, "call", return_value={"task": None}) as call:
+            self.assertEqual(await self.run_live(None, 10, rpm=22), [])
+            call.assert_called_once()
 
     async def test_high_gear_waits_for_initial_guard(self):
         async def guarded(page, a, *args, on_ready):

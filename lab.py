@@ -54,12 +54,18 @@ async def guard(page, status, postal=True):
     u = urlsplit(page.url)
     if u.hostname != "www.amazon.fr" or u.scheme != "https":
         raise Halt("站点不符")
-    title = await page.title()
+    title, login, challenge = await asyncio.gather(
+        page.title(),
+        page.locator(
+            "#authportal-main-section, #ap_email:visible, #ap_email_login:visible, #ap_password:visible"
+        ).count(),
+        page.locator(
+            '#captchacharacters,form[action*="validateCaptcha"],#auth-captcha-image,form[action*="validateChallenge"],#challenge-container'
+        ).count(),
+    )
     if (
         u.path.startswith("/ap/")
-        or await page.locator(
-            "#authportal-main-section, #ap_email:visible, #ap_email_login:visible, #ap_password:visible"
-        ).count()
+        or login
         or re.fullmatch(
             r"\s*(?:amazon(?:\.fr)?\s*[-:|–]?\s*)?(?:sign[ -]?in|se connecter|connexion)(?:\s*[-:|–]?\s*amazon(?:\.fr)?)?\s*",
             title,
@@ -67,9 +73,7 @@ async def guard(page, status, postal=True):
         )
     ):
         raise Halt("登录页，已停止访问")
-    if await page.locator(
-        '#captchacharacters,form[action*="validateCaptcha"],#auth-captcha-image,form[action*="validateChallenge"],#challenge-container'
-    ).count() or re.search("captcha|robot check", title, re.I):
+    if challenge or re.search("captcha|robot check", title, re.I):
         raise Halt("验证页，已停止访问")
     if u.path.startswith("/errors/") or re.search(
         "toutes nos excuses|désolé|sorry|access denied", title, re.I
@@ -298,7 +302,12 @@ async def one(p, a, days, detail=False, *, on_ready=None):
     row = await stable_read(p, task)
     if row is None:
         await p.wait_for_load_state("load", timeout=45000)
-        await asyncio.sleep(1.5)
+        # Keep the full post-load settling window, counting time spent probing.
+        elapsed = await p.evaluate("""() => {
+            const end = performance.getEntriesByType('navigation')[0]?.loadEventEnd;
+            return end > 0 ? Math.max(0, performance.now() - end) : 0;
+        }""")
+        await asyncio.sleep(max(0, 1.5 - elapsed / 1000))
         row = await snapshot(p, task)
         row["readPath"] = "完整读取"
     else:

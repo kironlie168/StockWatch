@@ -27,6 +27,10 @@ class Pace:
         self.interval = 60 / rpm
         self.lock = asyncio.Lock()
         self.next = 0
+        self.changed = asyncio.Event()
+
+    def notify(self):
+        self.changed.set()
 
     async def enter(self, ctl, ready=None):
         async with self.lock:
@@ -34,7 +38,11 @@ class Pace:
                 delay = self.next - time.monotonic()
                 if not ctl.pause.is_set() and delay <= 0:
                     if ready is not None and not ready():
-                        await asyncio.sleep(0.05)
+                        self.changed.clear()
+                        try:
+                            await asyncio.wait_for(self.changed.wait(), 0.2)
+                        except TimeoutError:
+                            pass
                         continue
                     self.next = time.monotonic() + self.interval
                     return True

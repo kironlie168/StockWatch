@@ -18,7 +18,7 @@ import live
 import store
 
 RANGES = {
-    "channels": (1, 6, 2), "limit": (0, 10000, 0), "speed": (1, live.MAX_RPM, 6),
+    "channels": (1, 6, 1), "limit": (0, 10000, 0), "speed": (1, live.MAX_RPM, 10),
     "slots": (1, 8, 4), "rpm": (1, 60, 12), "days": (1, 60, 5),
     "recycle": (5, 250, 40), "sample": (1, 10000, 50),
 }
@@ -189,7 +189,7 @@ class Preferences(QDialog):
 
         form = section("正式盘点", "各通道共用每分钟上限。设置在下次启动任务时生效。")
         field("shop", "默认店铺", ["CD1", "CD2"])
-        field("channels", "并发通道", unit=" 路")
+        channels = field("channels", "并发通道", unit=" 路")
         gear = QComboBox()
         gear.addItems([f"{name}   ·   每分钟 {n} 件" for name, n in live.PRESETS.items()] + ["自定义"])
         form.addRow("速度档位", gear)
@@ -203,11 +203,19 @@ class Preferences(QDialog):
 
         def update(n):
             gear.blockSignals(True)
-            gear.setCurrentIndex(rates.index(n) if n in rates else len(rates))
+            gear.setCurrentIndex(live.gear_index(n, channels.value()))
             gear.blockSignals(False)
             note.setText(f"起步 {live.start_rate(n)} 件/分，间隔至少 {60/n:.1f} 秒。异常后连续正常 5 分钟再逐步提速。")
         speed.valueChanged.connect(update)
-        gear.currentIndexChanged.connect(lambda i: speed.setValue(rates[i]) if 0 <= i < len(rates) else speed.setFocus())
+        def choose(i):
+            if 0 <= i < len(rates):
+                channels.setValue(live.PRESET_SLOTS[i])
+                speed.setValue(rates[i])
+                update(speed.value())
+            else:
+                speed.setFocus()
+        channels.valueChanged.connect(lambda _: update(speed.value()))
+        gear.currentIndexChanged.connect(choose)
         update(speed.value())
 
         form = section("本地测试", "手动测试与运营池对照均不回传。对照模式使用店铺的配送时效。")
