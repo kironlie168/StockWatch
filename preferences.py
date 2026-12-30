@@ -23,7 +23,7 @@ RANGES = {
     "recycle": (5, 250, 40), "sample": (1, 10000, 50),
 }
 DEFAULTS = {k: spec[2] for k, spec in RANGES.items()}
-DEFAULTS.update(shop="CD1", mode="手动测试", tray=True, light=False)
+DEFAULTS.update(shop="CD1", mode="手动测试", tray=True, light=False, auto_update=True)
 
 
 def read_settings(path):
@@ -51,6 +51,7 @@ def read_settings(path):
     if raw.get("shop") in ("CD1", "CD2"):
         cfg["shop"] = raw["shop"]
     cfg["tray"] = raw.get("tray") is not False
+    cfg["auto_update"] = raw.get("auto_update") is not False
     return cfg, ""
 
 
@@ -286,6 +287,9 @@ class Preferences(QDialog):
         self.startup = QCheckBox("登录 Windows 后启动到托盘")
         self.startup.setChecked(autostart())
         form.addRow(self.startup)
+        self.update_box = QCheckBox("从 GitHub 自动更新正式版（空闲时重启）")
+        self.update_box.setChecked(cfg.get("auto_update", True))
+        form.addRow(self.update_box)
         folder = QPushButton("打开本机数据目录")
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(store.ROOT))))
         form.addRow(folder)
@@ -303,6 +307,7 @@ class Preferences(QDialog):
                 else:
                     w.setCurrentText(DEFAULTS[key])
             self.tray.setChecked(True)
+            self.update_box.setChecked(True)
         reset.clicked.connect(defaults)
         reset.setToolTip("保留服务器、证书及开机启动设置")
         actions.addWidget(reset)
@@ -353,7 +358,8 @@ class Preferences(QDialog):
     def commit(self):
         if self.searching:
             return
-        self.result_cfg = dict(light=False, tray=self.tray.isChecked())
+        self.result_cfg = dict(light=False, tray=self.tray.isChecked(),
+                               auto_update=self.update_box.isChecked())
         for key, w in self.fields.items():
             self.result_cfg[key] = w.value() if isinstance(w, QSpinBox) else w.currentText()
         try:

@@ -6,3 +6,4 @@ psutil==7.2.2
 pyside6-essentials==6.12.1
 shiboken6==6.12.1
 tzdata==2026.6
+cryptography==51.0.1

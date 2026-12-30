@@ -28,3 +28,6 @@
 !/pairing.py
 !/test_pairing.py
 !/test_batch_selection.py
+!/updater.py
+!/test_updater.py
+!/sign_update.py

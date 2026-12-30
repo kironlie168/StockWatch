@@ -42,7 +42,9 @@ import preferences
 import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
-VERSION = "3.2.1"
+import updater
+VERSION = "3.3.0"
+UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
 QFrame#panel, QWidget#sheet {background:white;border:1px solid #dae4ed;border-radius:10px}
@@ -286,6 +288,11 @@ class Window(QMainWindow):
         self.activity = label(heading, "●  就绪", "section")
         self.connection = btn(heading, "", lambda: self.options(2))
         heading.addStretch()
+        self.update_btn = btn(heading, f"v{VERSION} · 检查更新", self.manual_update)
+        self.update_btn.setVisible(bool(getattr(sys, "frozen", False)))
+        self.pending_version = None
+        self.update_after = None
+        self.checking_update = False
         self.caption = label(heading, "", "muted")
         cards = line(v)
         self.stats = []
@@ -453,6 +460,91 @@ class Window(QMainWindow):
         if settings_error:
             self.status.setText(settings_error)
 
+    def start_updates(self):
+        self.check_timer = QTimer(self)
+        self.check_timer.timeout.connect(self.check_update)
+        self.check_timer.start(6 * 3600 * 1000)
+        self.install_timer = QTimer(self)
+        self.install_timer.timeout.connect(self.update_tick)
+        self.install_timer.start(1000)
+        if (UPDATES / "failed").exists():
+            self.update_btn.setText("更新失败 · 手动重试")
+            self.update_btn.setToolTip("已保留旧版，请检查安装目录写入权限和 updates/error.log")
+        else:
+            QTimer.singleShot(8000, self.check_update)
+
+    def check_update(self, manual=False):
+        if self.checking_update or self.pending_version:
+            return
+        if not manual and (not self.cfg["auto_update"] or (UPDATES / "failed").exists()):
+            return
+        self.checking_update = True
+        self.update_btn.setText("检查并下载更新…")
+        self.update_btn.setEnabled(False)
+        def worker():
+            try:
+                result = updater.prepare(UPDATES, VERSION)
+            except Exception as exc:
+                result = exc
+            self.stream.put(("update", result))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_result(self, result):
+        self.checking_update = False
+        self.update_btn.setEnabled(True)
+        if isinstance(result, Exception):
+            self.update_btn.setText("更新检查失败 · 重试")
+            self.update_btn.setToolTip(f"{type(result).__name__} · {str(result)[:160]}")
+        elif result:
+            self.pending_version = result
+            self.update_btn.setText(f"安装 v{result}")
+            self.update_btn.setToolTip("已验证签名和文件。点击立即安装，或等待空闲自动更新。")
+        else:
+            self.update_btn.setText(f"v{VERSION} · 已是最新")
+            self.update_btn.setToolTip("点击重新检查 GitHub 正式版")
+
+    def update_blocked(self):
+        return (self.active or self.busy or self.managing or self.closing
+                or QApplication.activeModalWidget() is not None
+                or bool(self.text.toPlainText().strip()))
+
+    def manual_update(self):
+        if not self.pending_version:
+            self.check_update(True)
+        elif self.update_blocked():
+            QMessageBox.information(self, "更新已就绪", "请先结束任务、关闭设置并保存或清空手动测试清单。")
+        elif QMessageBox.question(self, "安装更新", f"安装 v{self.pending_version} 并重启工作台？") == QMessageBox.Yes:
+            self.apply_update()
+
+    def update_tick(self):
+        if not self.pending_version:
+            return
+        if self.update_blocked() or not self.cfg["auto_update"] or (UPDATES / "failed").exists():
+            self.update_after = None
+            self.update_btn.setText(f"待安装 v{self.pending_version}")
+            return
+        if self.update_after is None:
+            self.update_after = time.monotonic() + 30
+        left = int(self.update_after - time.monotonic() + 0.999)
+        if left > 0:
+            self.update_btn.setText(f"v{self.pending_version} · {left} 秒后重启")
+        else:
+            self.apply_update()
+
+    def apply_update(self):
+        if self.update_blocked():
+            return
+        try:
+            (UPDATES / "failed").unlink(missing_ok=True)
+            updater.handoff(UPDATES, not self.isVisible())
+        except OSError as exc:
+            self.pending_version = self.update_after = None
+            self.update_result(exc)
+            return
+        self.install_timer.stop()
+        self.close()
+        QApplication.quit()
+
     def auto_connect(self):
         if self.busy or self.active or not self.isVisible() or QApplication.activeModalWidget():
             return
@@ -565,7 +657,10 @@ class Window(QMainWindow):
                        limit=self.live_limit.value(), speed=self.live_rpm.value(), sample=self.count.value())
         dlg = preferences.Preferences(self, current, autostart, page)
         if dlg.exec():
+            enabled = not self.cfg["auto_update"] and dlg.result_cfg["auto_update"]
             self.cfg = dlg.result_cfg
+            if enabled and hasattr(self, "check_timer"):
+                self.check_update()
             self.live_shop.setCurrentText(self.cfg["shop"])
             self.shop.setCurrentText(self.cfg["shop"])
             self.count.setValue(self.cfg["sample"])
@@ -1000,7 +1095,9 @@ class Window(QMainWindow):
             )
         while not self.stream.empty():
             k, v = self.stream.get()
-            if k == "snapshot":
+            if k == "update":
+                self.update_result(v)
+            elif k == "snapshot":
                 self.busy = False
                 self.buttons()
                 name, (items, days) = v
@@ -1082,6 +1179,8 @@ def main():
     os.environ["TEMP"] = os.environ["TMP"] = str(runtime)
     DATA.mkdir(exist_ok=True)
     OUT.mkdir(exist_ok=True)
+    if getattr(sys, "frozen", False) and sys.argv[1:2] == ["--install-update"]:
+        return updater.installer(UPDATES, VERSION, sys.argv[2:])
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
@@ -1128,6 +1227,8 @@ def main():
 
     sys.excepthook = err
     win = Window(store.History())
+    if getattr(sys, "frozen", False):
+        win.start_updates()
 
     def show():
         if (DATA / "show").exists():
