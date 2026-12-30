@@ -532,7 +532,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         min(65, max(1, deadline - time.monotonic() - 15)),
                     )
                     if r.get("asin") != a:
-                        raise lab.Halt("商品编号不匹配")
+                        raise lab.ItemIssue("商品编号不匹配")
                     if r.get("result") == "error":
                         read_errors += 1
                         if read_errors >= 3:
@@ -546,7 +546,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     reason = runner.short(exc)
                     if await lost_browser(exc):
                         reason = "Chrome 断开，未完成读取，交由 CD 安排重试"
-                    elif isinstance(exc, lab.TransportFailure):
+                    elif isinstance(exc, (lab.ItemIssue, lab.TransportFailure, TimeoutError)):
                         read_errors += 1
                         if read_errors >= 3:
                             pace.next = max(pace.next, time.monotonic() + 300)
@@ -574,7 +574,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         asin=a,
                         result="error",
                         label="读取异常",
-                        operatorIssue=True,
+                        operatorIssue=not isinstance(exc, lab.ItemIssue),
                         note="Python 读取异常 · " + reason,
                     )
                 uncertain = (
@@ -630,6 +630,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     ack=ack,
                     task=t["id"],
                     note=f"#{t['id']} · {ack} · {r.get('readPath', '读取异常')} · "
+                    + (r["addressCheck"] + "，已重新核验 · " if r.get("addressCheck") else "")
                     + r.get("note", ""),
                 )
                 key = f"{a}#{t['id']}"

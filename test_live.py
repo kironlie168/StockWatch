@@ -471,6 +471,29 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.claimed, 1)
         self.assertEqual(self.c.receipts[0]["result"], "error")
 
+    async def test_one_bad_item_returns_only_that_task(self):
+        async def read(page, a, *args):
+            if self.c.claimed == 1:
+                raise lab.ItemIssue("网址参数变化 · 未能稳定核验商品")
+            return dict(fake(a), shipper="Amazon")
+        with patch.object(live, "BACKOFF", (0, 0, 0, 0)):
+            rows = await self.run_live(read, 2, rpm=1)
+        self.assertFalse(self.ctl.stop.is_set())
+        self.assertEqual([r["result"] for r in self.c.receipts], ["error", "ok"])
+        first = self.c.receipts[0]
+        self.assertFalse(first.get("operatorIssue"))
+        self.assertFalse({"price", "pageMissing", "asinRedirect"} & first.keys())
+        self.assertEqual(rows[0][2]["ack"], "已退回队列")
+
+    async def test_mismatched_result_never_delists(self):
+        async def read(page, a, *args):
+            return dict(asin="B000000002", result="empty", pageMissing=True)
+        await self.run_live(read, 1)
+        self.assertFalse(self.ctl.stop.is_set())
+        self.assertEqual(self.c.receipts[0]["result"], "error")
+        self.assertNotIn("pageMissing", self.c.receipts[0])
+        self.assertGreater(self.pace.next, time.monotonic()+25)
+
     async def test_report_deadline_and_backoff(self):
         from unittest.mock import Mock, AsyncMock, call
         self.c.call = Mock(side_effect=[OSError(),OSError(),OSError(),dict(state="done")])

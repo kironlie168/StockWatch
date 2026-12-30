@@ -2,6 +2,7 @@ import asyncio, re, time, csv, datetime as dt, json, os
 from pathlib import Path
 from urllib.parse import urlsplit
 from playwright.async_api import async_playwright
+from playwright.async_api import Error as PageError, TimeoutError as PageTimeout
 
 from store import ROOT
 from check import inspect_page
@@ -43,6 +44,10 @@ SAMPLE = "B09BFF7XBT B07LDH3TWM B08HVSC3B7 B0052WS79W B0CQHW6YD8 B006GMTSD6"
 
 class Halt(Exception):
     pass
+
+
+class ItemIssue(Exception):
+    """Discard this item's evidence. Do not stop other lanes or modify stock."""
 
 
 class TransportFailure(Halt):
@@ -94,7 +99,6 @@ async def navigate(p, url):
     # Some pages are initially accepted (202) and navigate again on their own.
     # Never parse a 202 body or retry a login, a challenge or throttled response.
     import asyncio
-    from playwright.async_api import TimeoutError as PageTimeout, Error as PageError
 
     responses = asyncio.Queue()
 
@@ -106,10 +110,23 @@ async def navigate(p, url):
     try:
         try:
             res = await p.goto(url, wait_until="domcontentloaded", timeout=45000)
+        except PageTimeout as exc:
+            if product_id(url) and responses.empty():
+                raise ItemIssue("商品页未响应，读取超时") from exc
+            if product_id(url) and product_id(p.url):
+                docs = []
+                while not responses.empty():
+                    docs.append(responses.get_nowait().status)
+                if docs and docs[-1] == 200 and all(code == 200 or 300 <= code < 400 for code in docs):
+                    await guard(p, 200, False)
+                    raise ItemIssue("商品页加载超时") from exc
+            raise
         except PageError as exc:
             if responses.empty() and any(code in str(exc) for code in (
                 "net::ERR_INTERNET_DISCONNECTED", "net::ERR_NETWORK_CHANGED",
                 "net::ERR_NAME_NOT_RESOLVED", "net::ERR_CONNECTION_TIMED_OUT",
+                "net::ERR_CONNECTION_RESET", "net::ERR_TIMED_OUT",
+                "net::ERR_HTTP2_PROTOCOL_ERROR", "net::ERR_ABORTED",
             )):
                 raise TransportFailure("网络连接失败，未收到商品页") from exc
             raise
@@ -137,6 +154,9 @@ async def navigate(p, url):
                 await next_doc.finished()
                 await p.wait_for_load_state("domcontentloaded")
                 if p.url.split("#")[0] != next_doc.url.split("#")[0]:
+                    if product_id(url) and product_id(p.url):
+                        await guard(p, next_doc.status, False, check_missing=True)
+                        raise ItemIssue("商品页跳转未完成，需重新核验")
                     raise Halt("页面跳转未完成")
                 return next_doc
     except (TimeoutError, PageTimeout):
@@ -253,17 +273,45 @@ PROBE = """() => {
 }"""
 
 
+def product_id(url):
+    u = urlsplit(url)
+    match = re.fullmatch(r"/(?:[^/]+/)?(?:dp|gp/product)/([A-Z0-9]{10})(?:/ref=[^/]*)?/?", u.path)
+    return match[1] if match and u.scheme == "https" and u.netloc == "www.amazon.fr" else None
+
+
+def navigating(exc):
+    return any(s in str(exc) for s in ("Execution context was destroyed", "page is navigating",
+                                       "Cannot find context with specified id"))
+
+
 async def snapshot(p, task):
-    title = await guard(p, 200)
-    url = p.url
-    html = await p.content()
-    if p.url != url:
-        raise Halt("取页期间商品地址改变，已暂停")
-    # Same system-local date as Yingdao, delivery window still comes from CD.
-    row, stop = await asyncio.to_thread(inspect_page, task, url, html, title)
-    if stop:
-        raise Halt(row["note"])
-    return row
+    change = ""
+    for attempt in range(2):
+        url = p.url
+        try:
+            title = await guard(p, 200)
+            if p.url == url:
+                html = await p.content()
+                if p.url == url:
+                    row, stop = await asyncio.to_thread(inspect_page, task, url, html, title)
+                    if stop:
+                        raise Halt(row["note"])
+                    if p.url == url:
+                        if change:
+                            row["addressCheck"] = change
+                        return row
+        except PageError as exc:
+            if not navigating(exc):
+                raise
+        # Never reuse HTML captured across a navigation. Do not log query strings.
+        await asyncio.sleep(.35)
+        await guard(p, 200, False)
+        old, new = product_id(url), product_id(p.url)
+        change = ("网址参数变化" if old and url != p.url and urlsplit(url).path == urlsplit(p.url).path
+                  else f"商品路径变化 {old or '未知'} → {new or '未知'}")
+        if not new or attempt:
+            raise ItemIssue(change + " · 未能稳定核验商品")
+    raise ItemIssue("页面未稳定")
 
 
 async def stable_read(p, task):
@@ -299,30 +347,55 @@ async def confirmed_missing(p, task, res, title):
     # never be used to read a price, an offer or a redirected product.
     url = p.url
     asin = task["asin"]
-    reason = f"HTTP {res.status} · 未确认商品页不存在，已停止访问"
+    reason = f"HTTP {res.status} · 未确认商品页不存在"
     if (res.url.split("#")[0] != url.split("#")[0]
             or urlsplit(url).path.rstrip("/") not in (f"/dp/{asin}", f"/gp/product/{asin}")):
-        raise Halt(reason)
+        raise ItemIssue(reason)
     await p.wait_for_load_state("load", timeout=45000)
     await asyncio.sleep(1.5)
     if await guard(p, res.status, False, check_missing=True) != title:
-        raise Halt(reason)
+        raise ItemIssue(reason)
     text = plain(await p.locator("body").inner_text(timeout=3000))
+    if re.search(r"captcha|robot check|access denied|automated access|"
+                 r"entrez les caracteres|enter the characters", text):
+        raise Halt(f"HTTP {res.status} · 验证页或访问受限，已停止访问")
     if (not re.search(r"vous cherchez quelque chose|page (?:est )?introuvable|"
                       r"page (?:que vous .{0,70})?(?:n.existe (?:pas|plus)|n.a pas ete trouvee)|"
                       r"looking for something|couldn.t find that page|page not found", text)
-            or re.search(r"captcha|robot check|access denied|automated access|"
-                         r"entrez les caracteres|enter the characters", text)
             or await p.locator("#productTitle,#ASIN,#desktop_buybox,#buybox,#add-to-cart-button").count()):
-        raise Halt(reason)
+        raise ItemIssue(reason)
     html = await p.content()
     row, stop = await asyncio.to_thread(inspect_page, task, url, html, title)
-    if stop or not row.get("pageMissing") or p.url != url:
-        raise Halt(reason)
+    if stop:
+        raise Halt(row["note"])
+    if not row.get("pageMissing") or p.url != url:
+        raise ItemIssue(reason)
     return dict(row, readPath=f"商品页核验 HTTP {res.status}")
 
 
 async def one(p, a, days, detail=False, *, on_ready=None):
+    # Monitor later top-level navigations too, including those during a re-read.
+    blocked = []
+    def response(res):
+        if (res.status in (401, 403, 429, 503) and res.request.is_navigation_request()
+                and res.frame == p.main_frame):
+            blocked.append(res.status)
+    p.on("response", response)
+    try:
+        return await read_product(p, a, days, detail, on_ready=on_ready)
+    except PageError as exc:
+        if p.is_closed() or isinstance(exc, PageTimeout) or navigating(exc):
+            if not p.is_closed():
+                await guard(p, 200, False)
+            raise ItemIssue("商品页关闭、加载超时或跳转未稳定") from exc
+        raise
+    finally:
+        p.remove_listener("response", response)
+        if blocked:
+            raise Halt(f"HTTP {blocked[0]}，已停止访问")
+
+
+async def read_product(p, a, days, detail=False, *, on_ready=None):
     res = await navigate(p, BASE + "/dp/" + a + "?psc=1")
     status = res.status if res else 0
     title = await guard(p, status, False, check_missing=True)
@@ -347,7 +420,7 @@ async def one(p, a, days, detail=False, *, on_ready=None):
         await asyncio.sleep(max(0, 1.5 - elapsed / 1000))
         row = await snapshot(p, task)
         if row.get("pageMissing"):
-            raise Halt("读取过程中页面变为缺页，已停止访问")
+            raise ItemIssue("读取过程中页面变为缺页，需重新确认")
         row["readPath"] = "完整读取"
     elif not missing:
         row["readPath"] = "稳定快读"

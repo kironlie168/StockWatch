@@ -96,11 +96,11 @@ async def batch(db, j, ctl, emit, ctx, pace, read=lab.one):
                         read(page, a, cfg["days"], True), timeout=65
                     )
                     if r["asin"] != a:
-                        raise lab.Halt("结果与目标 ASIN 不一致")
+                        raise lab.ItemIssue("结果与目标 ASIN 不一致")
                 except lab.Halt as e:
                     protect(a + " · " + short(e))
                     return
-                except (BrowserError, TimeoutError) as e:
+                except (BrowserError, TimeoutError, lab.ItemIssue) as e:
                     if not ctx.browser.is_connected():
                         raise
                     msg = short(e)

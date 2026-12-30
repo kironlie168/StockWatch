@@ -4,6 +4,56 @@ from unittest.mock import patch
 
 
 class Guard(unittest.IsolatedAsyncioTestCase):
+    async def test_change_during_snapshot(self):
+        os.environ["TEMP"] = os.environ["TMP"] = str(lab.ROOT / "runtime")
+        a, b = "B000000001", "B000000002"
+        task = dict(asin=a, id=1, lease="test", deliveryDays=5)
+        html = ('<span id="glow-ingress-line2">93120</span><span id="productTitle">Test</span>'
+                f'<input type="hidden" id="ASIN" value="{a}">')
+        async with lab.async_playwright() as pw:
+            ctx = await lab.launch(pw)
+            try:
+                await ctx.set_offline(True)
+                p = await ctx.new_page()
+                await p.route("**/*", lambda r: r.fulfill(status=200, content_type="text/html", body=html))
+                original = p.content
+                for mode in ("query", "redirect", "unstable", "challenge"):
+                    with self.subTest(mode=mode):
+                        await p.goto(lab.BASE + "/dp/" + a)
+                        calls = []
+                        async def content():
+                            stale = await original()
+                            calls.append(1)
+                            if len(calls) == 1 or mode == "unstable":
+                                path = "/dp/" + (b if mode == "redirect" else a)
+                                await p.evaluate("u => history.replaceState({}, '', u)", path + "?private=" + str(len(calls)))
+                                if mode == "redirect":
+                                    await p.evaluate("id => document.querySelector('#ASIN').value = id", b)
+                                if mode == "challenge":
+                                    await p.evaluate("document.title='Robot Check'")
+                                return "<title>stale</title>"
+                            return stale
+                        with patch.object(p, "content", content):
+                            if mode == "challenge":
+                                with self.assertRaisesRegex(lab.Halt, "验证页"):
+                                    await lab.snapshot(p, task)
+                            elif mode == "unstable":
+                                with self.assertRaises(lab.ItemIssue) as caught:
+                                    await lab.snapshot(p, task)
+                                self.assertNotIn("private", str(caught.exception))
+                                self.assertEqual(len(calls), 2)
+                            else:
+                                row = await lab.snapshot(p, task)
+                                self.assertEqual(len(calls), 2)
+                                self.assertNotIn("private", row["addressCheck"])
+                                self.assertEqual(bool(row.get("asinRedirect")), mode == "redirect")
+                                if mode == "redirect":
+                                    self.assertEqual(row["observed"], b)
+                                else:
+                                    self.assertIn("参数变化", row["addressCheck"])
+            finally:
+                await ctx.browser.close()
+
     async def test_missing_and_redirect_offline(self):
         os.environ["TEMP"] = os.environ["TMP"] = str(lab.ROOT / "runtime")
         asin = "B000000001"
@@ -38,7 +88,8 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                             self.assertIsNone(row["price"])
                             self.assertEqual(ready, [1])
                         else:
-                            with self.assertRaisesRegex(lab.Halt, expected):
+                            error = lab.ItemIssue if expected == "HTTP 404" and "Access denied" not in html else lab.Halt
+                            with self.assertRaisesRegex(error, expected):
                                 await lab.one(p, asin, 5, True, on_ready=lambda: ready.append(1))
                             self.assertFalse(ready)
                         await p.unroute("**/*")
