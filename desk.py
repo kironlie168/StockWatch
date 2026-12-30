@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "3.3.1"
+VERSION = "3.3.2"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -1171,6 +1171,7 @@ class Window(QMainWindow):
                     r.get("asin", a)
                     + "   "
                     + r["label"]
+                    + (" · 已登记下架" if r.get("ack") == "已登记下架" else "")
                     + "   "
                     + str(r["sec"])
                     + " 秒"

@@ -288,6 +288,8 @@ async def report(client, t, r, deadline, on_retry=None):
             if reply.get("duplicate") is True:
                 return "重复回执已确认"
             if reply.get("state") == "done":
+                if r["result"] == "empty" and (r.get("pageMissing") or r.get("asinRedirect")):
+                    return "已登记下架"
                 return "已回传" + (" · 重采待确认" if reply.get("recheck") else "")
             if r["result"] == "error" and reply.get("state") in ("pending", "failed"):
                 return "已退回队列" if reply["state"] == "pending" else "已记录失败"
@@ -650,7 +652,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         if not await lost_browser(exc):
                             raise
                 page = None
-                if r["result"] == "error" or "重采" in ack:
+                if ack == "已登记下架":
+                    log(f"{a} · {r['label']} · {ack} · {r['note']}")
+                elif r["result"] == "error" or "重采" in ack:
                     log(a + " " + r["note"])
         except Exception as exc:
             stop("正式盘点暂停 · " + runner.short(exc))

@@ -1,8 +1,63 @@
 import unittest, os, lab
 from pathlib import Path
+from unittest.mock import patch
 
 
 class Guard(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_and_redirect_offline(self):
+        os.environ["TEMP"] = os.environ["TMP"] = str(lab.ROOT / "runtime")
+        asin = "B000000001"
+        other = "B000000002"
+        async with lab.async_playwright() as pw:
+            ctx = await lab.launch(pw)
+            try:
+                await ctx.set_offline(True)
+                p = await ctx.new_page()
+                banner = "<title>Amazon.fr : Page introuvable</title><p>Vous cherchez quelque chose ?</p>"
+                for status, html, expected in [
+                    (404, banner, "商品页不存在"),
+                    (200, banner, "商品页不存在"),
+                    (404, "<title>Not Found</title>404", "HTTP 404"),
+                    (404, banner + '<input id="ASIN">', "HTTP 404"),
+                    (404, banner + '<form action="/validateCaptcha"></form>', "验证页"),
+                    (404, banner + '<input id="ap_password">', "登录页"),
+                    (404, banner + "<p>Access denied</p>", "HTTP 404"),
+                    (403, banner, "HTTP 403"),
+                    (429, banner, "HTTP 429"),
+                    (503, banner, "HTTP 503"),
+                ]:
+                    with self.subTest(status=status, expected=expected):
+                        await p.route("**/*", lambda r: r.fulfill(status=status, body=html,
+                                      content_type="text/html; charset=utf-8"))
+                        ready = []
+                        if expected == "商品页不存在":
+                            row = await lab.one(p, asin, 5, True, on_ready=lambda: ready.append(1))
+                            self.assertEqual((row["label"], row["result"], row["observed"]),
+                                             (expected, "empty", asin))
+                            self.assertIs(row["pageMissing"], True)
+                            self.assertIsNone(row["price"])
+                            self.assertEqual(ready, [1])
+                        else:
+                            with self.assertRaisesRegex(lab.Halt, expected):
+                                await lab.one(p, asin, 5, True, on_ready=lambda: ready.append(1))
+                            self.assertFalse(ready)
+                        await p.unroute("**/*")
+
+                async def route(r):
+                    await r.fulfill(status=200, content_type="text/html",
+                        body=f'<span id="glow-ingress-line2">93120</span><span id="productTitle">Test</span>'
+                             f'<input type="hidden" id="ASIN" value="{other}">')
+                await p.route("**/*", route)
+                # Chromium bypasses the offline route on a real 302's second leg.
+                async def landing(page, url):
+                    return await page.goto(url.replace(asin, other))
+                with patch.object(lab, "navigate", landing):
+                    row = await lab.one(p, asin, 5, True)
+                self.assertEqual((row["label"], row["observed"], row["asin"]), ("ASIN 跳转", other, asin))
+                self.assertTrue(row["asinRedirect"])
+            finally:
+                await ctx.browser.close()
+
     async def test_pages(self):
         os.environ["TEMP"] = os.environ["TMP"] = str(lab.ROOT / "runtime")
         async with lab.async_playwright() as pw:

@@ -5,6 +5,7 @@ from playwright.async_api import async_playwright
 
 from store import ROOT
 from check import inspect_page
+from france import plain
 
 BASE = "https://www.amazon.fr"
 ZIP = "93120"
@@ -48,8 +49,8 @@ class TransportFailure(Halt):
     """Connection failed before the site returned any main-document response."""
 
 
-async def guard(page, status, postal=True):
-    if status != 200:
+async def guard(page, status, postal=True, *, check_missing=False):
+    if status != 200 and not (check_missing and status == 404):
         raise Halt(f"HTTP {status}，已停止访问")
     u = urlsplit(page.url)
     if u.hostname != "www.amazon.fr" or u.scheme != "https":
@@ -131,7 +132,7 @@ async def navigate(p, url):
                 next_doc = await responses.get()
                 if next_doc.status == 202 or 300 <= next_doc.status < 400:
                     continue
-                if next_doc.status != 200:
+                if next_doc.status not in (200, 404):
                     return next_doc
                 await next_doc.finished()
                 await p.wait_for_load_state("domcontentloaded")
@@ -293,13 +294,49 @@ async def stable_read(p, task):
     return None
 
 
+async def confirmed_missing(p, task, res, title):
+    # Error documents often have no delivery header. This exception must
+    # never be used to read a price, an offer or a redirected product.
+    url = p.url
+    asin = task["asin"]
+    reason = f"HTTP {res.status} · 未确认商品页不存在，已停止访问"
+    if (res.url.split("#")[0] != url.split("#")[0]
+            or urlsplit(url).path.rstrip("/") not in (f"/dp/{asin}", f"/gp/product/{asin}")):
+        raise Halt(reason)
+    await p.wait_for_load_state("load", timeout=45000)
+    await asyncio.sleep(1.5)
+    if await guard(p, res.status, False, check_missing=True) != title:
+        raise Halt(reason)
+    text = plain(await p.locator("body").inner_text(timeout=3000))
+    if (not re.search(r"vous cherchez quelque chose|page (?:est )?introuvable|"
+                      r"page (?:que vous .{0,70})?(?:n.existe (?:pas|plus)|n.a pas ete trouvee)|"
+                      r"looking for something|couldn.t find that page|page not found", text)
+            or re.search(r"captcha|robot check|access denied|automated access|"
+                         r"entrez les caracteres|enter the characters", text)
+            or await p.locator("#productTitle,#ASIN,#desktop_buybox,#buybox,#add-to-cart-button").count()):
+        raise Halt(reason)
+    html = await p.content()
+    row, stop = await asyncio.to_thread(inspect_page, task, url, html, title)
+    if stop or not row.get("pageMissing") or p.url != url:
+        raise Halt(reason)
+    return dict(row, readPath=f"商品页核验 HTTP {res.status}")
+
+
 async def one(p, a, days, detail=False, *, on_ready=None):
     res = await navigate(p, BASE + "/dp/" + a + "?psc=1")
-    await guard(p, res.status if res else 0, False)
+    status = res.status if res else 0
+    title = await guard(p, status, False, check_missing=True)
+    task = dict(id=0, lease="offline", asin=a, deliveryDays=days)
+    missing = status == 404 or re.fullmatch(
+        r"(?:amazon\.fr\s*[:|-]?\s*)?(?:404\s*[-:]?\s*)?"
+        r"(?:page introuvable|page non trouvee|page not found)(?:\s*[-|:]\s*amazon\.fr)?",
+        plain(title))
+    if missing:
+        row = await confirmed_missing(p, task, res, title)
     if on_ready is not None:
         on_ready()
-    task = dict(id=0, lease="offline", asin=a, deliveryDays=days)
-    row = await stable_read(p, task)
+    if not missing:
+        row = await stable_read(p, task)
     if row is None:
         await p.wait_for_load_state("load", timeout=45000)
         # Keep the full post-load settling window, counting time spent probing.
@@ -309,8 +346,10 @@ async def one(p, a, days, detail=False, *, on_ready=None):
         }""")
         await asyncio.sleep(max(0, 1.5 - elapsed / 1000))
         row = await snapshot(p, task)
+        if row.get("pageMissing"):
+            raise Halt("读取过程中页面变为缺页，已停止访问")
         row["readPath"] = "完整读取"
-    else:
+    elif not missing:
         row["readPath"] = "稳定快读"
     note = row.get("note", "")
     result = {"ok": "合格", "late": "配送超时", "empty": "缺货", "error": "待复核"}[
@@ -318,12 +357,11 @@ async def one(p, a, days, detail=False, *, on_ready=None):
     ]
     if row.get("thirdParty"):
         result = "非亚马逊发货"
-    elif (
-        row.get("pageMissing")
-        or row.get("asinRedirect")
-        or "缺项" in note
-        or "变化" in note
-    ):
+    elif row.get("pageMissing"):
+        result = "商品页不存在"
+    elif row.get("asinRedirect"):
+        result = "ASIN 跳转"
+    elif "缺项" in note or "变化" in note:
         result = "待复核"
     elif result == "缺货" and re.search(r"库存不足|reste|plus que", note, re.I):
         result = "库存不足"

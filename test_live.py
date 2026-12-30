@@ -552,6 +552,28 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 self.c, t, dict(r, shipper="Unknown"), time.monotonic() + 50
             )
 
+    async def test_delist_receipt_and_continue(self):
+        async def read(page, a, *args):
+            if self.c.claimed == 1:
+                return dict(asin=a, result="empty", label="商品页不存在", price=None,
+                            note="法国站商品页不存在", observed=a, pageMissing=True, url=lab.BASE+"/dp/"+a)
+            if self.c.claimed == 2:
+                return dict(asin=a, result="empty", label="ASIN 跳转", price=None,
+                            note="亚马逊 ASIN 跳转", observed="B000000002", asinRedirect=True,
+                            url=lab.BASE+"/dp/B000000002")
+            return dict(fake(a), shipper="Amazon")
+        rows = await self.run_live(read, 3)
+        self.assertEqual([r["ack"] for _,_,r in rows], ["已登记下架", "已登记下架", "已回传"])
+        self.assertTrue(self.c.receipts[0]["pageMissing"])
+        self.assertTrue(self.c.receipts[1]["asinRedirect"])
+        self.assertFalse(self.ctl.stop.is_set())
+        task = dict(id=4, asin="B000000001", lease="a"*48)
+        self.c.call = lambda *a: dict(duplicate=True)
+        self.assertNotIn("已登记下架", await live.report(self.c, task, rows[0][2], time.monotonic()+50))
+        self.c.call = lambda *a: dict(state="failed")
+        with self.assertRaises(RuntimeError):
+            await live.report(self.c, task, rows[0][2], time.monotonic()+50)
+
     async def test_drain(self):
         async def read(page, a, *args):
             self.ctl.stop.set()
