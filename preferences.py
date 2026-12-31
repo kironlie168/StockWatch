@@ -192,33 +192,42 @@ class Preferences(QDialog):
         form = section("正式盘点", "各通道共用每分钟上限。设置在下次启动任务时生效。")
         field("shop", "默认店铺", ["CD1", "CD2"])
         channels = field("channels", "并发通道", unit=" 路")
-        gear = QComboBox()
-        gear.addItems([f"{name}   ·   每分钟 {n} 件" for name, n in live.PRESETS.items()] + ["自定义"])
-        form.addRow("速度档位", gear)
-        speed = field("speed", "全机上限", unit=" 件 / 分")
-        field("limit", "单批件数", unit=" 件").setSpecialValueText("持续领取")
-        note = QLabel()
-        note.setWordWrap(True)
-        note.setObjectName("muted")
-        form.addRow(note)
-        rates = list(live.PRESETS.values())
+        def task_gear(attributes):
+            gear = QComboBox()
+            gear.addItems([f"{name}   ·   每分钟 {n} 件" for name, n in live.PRESETS.items()] + ["自定义"])
+            form.addRow("速度档位", gear)
+            speed = field("attr_speed" if attributes else "speed", "全机上限", unit=" 件 / 分")
+            field("attr_limit" if attributes else "limit", "单批件数", unit=" 件").setSpecialValueText("持续领取")
+            note = QLabel()
+            note.setWordWrap(True)
+            note.setObjectName("muted")
+            form.addRow(note)
+            rates = list(live.PRESETS.values())
 
-        def update(n):
-            gear.blockSignals(True)
-            gear.setCurrentIndex(live.gear_index(n, channels.value()))
-            gear.blockSignals(False)
-            note.setText(f"起步 {live.start_rate(n)} 件/分，间隔至少 {60/n:.1f} 秒。异常后连续正常 5 分钟再逐步提速。")
-        speed.valueChanged.connect(update)
-        def choose(i):
-            if 0 <= i < len(rates):
-                channels.setValue(live.PRESET_SLOTS[i])
-                speed.setValue(rates[i])
-                update(speed.value())
-            else:
-                speed.setFocus()
-        channels.valueChanged.connect(lambda _: update(speed.value()))
-        gear.currentIndexChanged.connect(choose)
-        update(speed.value())
+            def update():
+                n = speed.value()
+                gear.blockSignals(True)
+                gear.setCurrentIndex(live.gear_index(n, 1 if attributes else channels.value(), attributes))
+                gear.blockSignals(False)
+                note.setText(f"起步 {live.start_rate(n)} 件/分，间隔至少 {60/n:.1f} 秒。异常后连续正常 5 分钟再逐步提速。")
+
+            def choose(i):
+                if 0 <= i < len(rates):
+                    if not attributes:
+                        channels.setValue(live.preset_slots(i))
+                    speed.setValue(rates[i])
+                    update()
+                else:
+                    speed.setFocus()
+                    speed.selectAll()
+            speed.valueChanged.connect(update)
+            if not attributes:
+                channels.valueChanged.connect(update)
+            gear.currentIndexChanged.connect(choose)
+            update()
+            return gear
+
+        self.inventory_gear = task_gear(False)
 
         form = section("本地测试", "手动测试与运营池对照均不回传。对照模式使用店铺的配送时效。")
         field("slots", "并发通道", unit=" 路")
@@ -281,8 +290,6 @@ class Preferences(QDialog):
         form.addRow(QLabel("手动测试可以跳过此项。更换服务器后须重新检查配对。"))
 
         form = section("通用", "启动工作台不会自动领取任务。历史批次续盘沿用原来的运行参数。")
-        field("attr_speed", "补属性每分钟上限", unit=" 件")
-        field("attr_limit", "补属性件数", unit=" 件").setSpecialValueText("持续领取")
         field("mode", "启动模式", ["手动测试", "运营池对照", "正式盘点", "补亚马逊属性"])
         self.tray = QCheckBox("最小化时收进系统托盘")
         self.tray.setChecked(cfg["tray"])
@@ -296,6 +303,8 @@ class Preferences(QDialog):
         folder = QPushButton("打开本机数据目录")
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(store.ROOT))))
         form.addRow(folder)
+        form = section("补亚马逊属性", "与盘点共用档位模板，独立保存速度和件数。每店单路执行，速度为上限。")
+        self.attribute_gear = task_gear(True)
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.setObjectName("warn")

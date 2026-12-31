@@ -158,7 +158,12 @@ class Agent:
         config = {k:c[k] for k in ("shop","slots","rpm","limit")}
         if c.get("attributes") if active else w.mode.currentIndex() == 3:
             config["kind"] = "attributes"
-        return dict(attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
+        profiles = dict(
+            inventory=dict(slots=w.cfg["channels"], rpm=w.cfg["speed"], limit=w.cfg["limit"]),
+            attributes=dict(slots=1, rpm=w.cfg["attr_speed"], limit=w.cfg["attr_limit"]))
+        presets = [dict(name=name, rpm=rpm, slots=live.preset_slots(i))
+                   for i, (name, rpm) in enumerate(live.PRESETS.items())]
+        return dict(profiles=profiles, presets=presets, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
                     state=self.state(), job=w.j if active else 0, ack=self.ack,
                     config=config,
                     cpu=round(psutil.cpu_percent()), memory=round(psutil.virtual_memory().percent),

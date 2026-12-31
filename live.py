@@ -27,9 +27,13 @@ def read_limit(rate, slots):
     return min(slots, 3 if rate >= 20 else 2 if rate > 10 else 1)
 
 
-def gear_index(rpm, slots):
+def preset_slots(index, attributes=False):
+    return 1 if attributes else PRESET_SLOTS[index]
+
+
+def gear_index(rpm, slots, attributes=False):
     return next((i for i, pair in enumerate(zip(PRESETS.values(), PRESET_SLOTS))
-                 if pair == (rpm, slots)), len(PRESETS))
+                 if (pair[0], preset_slots(i, attributes)) == (rpm, slots)), len(PRESETS))
 
 
 RECOVERY_SECONDS = 300

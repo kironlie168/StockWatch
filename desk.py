@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.1.0"
+VERSION = "4.1.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -631,7 +631,7 @@ class Window(QMainWindow):
     def choose_rate(self, index):
         rates = list(live.PRESETS.values())
         if 0 <= index < len(rates):
-            self.live_slots.setValue(live.PRESET_SLOTS[index])
+            self.live_slots.setValue(live.preset_slots(index, self.mode.currentIndex() == 3))
             self.live_rpm.setValue(rates[index])
             self.sync_rate()
         else:
@@ -639,14 +639,14 @@ class Window(QMainWindow):
             self.live_rpm.selectAll()
 
     def sync_rate(self):
-        if self.mode.currentIndex() == 3:
-            self.conf.setText("独立队列 · 每店单路 · 先在 CD 安排补属性任务")
-            return
+        attributes = self.mode.currentIndex() == 3
         rpm = self.live_rpm.value()
         self.gear.blockSignals(True)
-        self.gear.setCurrentIndex(live.gear_index(rpm, self.live_slots.value()))
+        self.gear.setCurrentIndex(live.gear_index(rpm, self.live_slots.value(), attributes))
         self.gear.blockSignals(False)
-        if self.mode.currentIndex() == 2:
+        if attributes:
+            self.conf.setText(f"补属性 · 每店单路 · {live.start_rate(rpm)} 件/分起步 · 上限 {rpm} 件/分")
+        elif self.mode.currentIndex() == 2:
             self.idle_channels()
             mode = ("轮流读页", "双页交错", "三页交错")[live.read_limit(rpm, self.live_slots.value()) - 1]
             self.conf.setText(f"{mode} · {live.start_rate(rpm)} 件/分起步 · 最短间隔 {60/rpm:.2f} 秒")
@@ -658,17 +658,24 @@ class Window(QMainWindow):
     def mode_changed(self):
         i = self.mode.currentIndex()
         self.stack.setCurrentIndex(min(i, 2))
+        previous = getattr(self, "_last_mode", None)
+        if previous in (2, 3) and previous != i:
+            if previous == 3:
+                self.cfg.update(attr_speed=self.live_rpm.value(), attr_limit=self.live_limit.value())
+            else:
+                self.cfg.update(channels=self.live_slots.value(), speed=self.live_rpm.value(),
+                                limit=self.live_limit.value())
         if i == 3:
             self.live_slots.setValue(1)
             self.live_rpm.setValue(self.cfg.get("attr_speed", 10))
             self.live_limit.setValue(self.cfg.get("attr_limit", 0))
-        elif getattr(self, "_last_mode", None) == 3:
+        elif previous == 3:
             self.live_slots.setValue(self.cfg["channels"])
             self.live_rpm.setValue(self.cfg["speed"])
             self.live_limit.setValue(self.cfg["limit"])
         self._last_mode = i
         self.live_slots.setEnabled(i != 3)
-        self.gear.setEnabled(i != 3)
+        self.gear.setToolTip("补属性固定单路，档位只调整速度上限" if i == 3 else "盘点档位同时调整并发和速度上限")
         self.idle_channels()
         if not self.busy:
             self.status.setText([

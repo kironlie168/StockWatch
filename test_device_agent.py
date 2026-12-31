@@ -12,6 +12,34 @@ class Device(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_config(dict(dict(slots=3,rpm=22,shop='CD1',limit=0),**{k:v}))
 
+    def test_profiles(self):
+        app = desk.QApplication.instance() or desk.QApplication([])
+        with tempfile.TemporaryDirectory() as folder, patch.object(desk,"DATA",Path(folder)):
+            w = desk.Window(store.History(":memory:"))
+            w.mode.setCurrentIndex(2)
+            w.gear.setCurrentIndex(3)
+            w.live_limit.setValue(50)
+            w.mode.setCurrentIndex(3)
+            self.assertTrue(w.gear.isEnabled())
+            for i,rpm in enumerate([10,15,18,22]):
+                w.gear.setCurrentIndex(i)
+                self.assertEqual((w.live_slots.value(),w.live_rpm.value(),w.gear.currentIndex()),(1,rpm,i))
+            w.live_limit.setValue(12)
+            w.gear.setCurrentIndex(2)
+            w.mode.setCurrentIndex(2)
+            self.assertEqual((w.gear.currentIndex(),w.live_limit.value()),(3,50))
+            w.mode.setCurrentIndex(3)
+            self.assertEqual((w.gear.currentIndex(),w.live_limit.value()),(2,12))
+            profiles=w.agent.snapshot()["profiles"]
+            self.assertEqual(profiles["attributes"],dict(slots=1,rpm=18,limit=12))
+            self.assertEqual(profiles["inventory"],dict(slots=3,rpm=22,limit=50))
+            dialog=desk.preferences.Preferences(w,w.cfg,lambda:False)
+            dialog.attribute_gear.setCurrentIndex(1)
+            self.assertEqual(dialog.fields["attr_speed"].value(),15)
+            self.assertEqual(dialog.fields["speed"].value(),22)
+            dialog.reject()
+            w.close()
+
     def test_attributes(self):
         app = desk.QApplication.instance() or desk.QApplication([])
         with tempfile.TemporaryDirectory() as folder, patch.object(desk,"DATA",Path(folder)), patch.object(
