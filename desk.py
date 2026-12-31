@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -252,6 +252,7 @@ class Window(QMainWindow):
         self.busy = False
         self.active = False
         self.closing = False
+        self.quit_all = False
         self.j = None
         self.rows = {}
         self.stream = queue.Queue()
@@ -291,6 +292,8 @@ class Window(QMainWindow):
         self.connection = btn(heading, "", lambda: self.options(2))
         self.remote = QCheckBox("设备中心")
         heading.addWidget(self.remote)
+        self.autorun = QCheckBox("登录自启")
+        heading.addWidget(self.autorun)
         heading.addStretch()
         self.update_btn = btn(heading, f"v{VERSION} · 检查更新", self.manual_update)
         self.update_btn.setVisible(bool(getattr(sys, "frozen", False)))
@@ -451,7 +454,7 @@ class Window(QMainWindow):
         self.tray.setToolTip("亚马逊盘点")
         menu = QMenu(self)
         menu.addAction("显示工作台", self.restore)
-        menu.addAction("退出", self.close)
+        menu.addAction("退出工作台与守护", self.exit_all)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
             lambda why: (
@@ -557,6 +560,7 @@ class Window(QMainWindow):
             self.update_result(exc)
             return
         self.install_timer.stop()
+        self.quit_all = True
         self.close()
         QApplication.quit()
 
@@ -1020,6 +1024,9 @@ class Window(QMainWindow):
         self.agent.attention = False
         self.standby = None
         self.ctl = runner.Control()
+        self.ctl.guard_memory = self.agent.buf
+        if self.agent.buf is not None:
+            self.agent.buf[0:2] = bytes(2)
         self.ctl.interactive = True
         self.busy = self.active = True
         self.slotsview.setRowCount(self.parameters["slots"])
@@ -1045,9 +1052,13 @@ class Window(QMainWindow):
         self.thread.start()
 
     def pause(self):
+        if self.agent.buf is not None:
+            self.agent.buf[1] = 1
         if self.ctl.pause.is_set():
             self.agent.attention = False
             self.ctl.pause.clear()
+            if self.agent.buf is not None:
+                self.agent.buf[1] = 0
             self.pausebtn.setText("暂停")
             self.status.setText("继续盘点")
         else:
@@ -1056,11 +1067,24 @@ class Window(QMainWindow):
             self.status.setText("暂停新任务 · 已打开的商品处理完后等待")
 
     def stop(self):
+        if self.agent.buf is not None:
+            self.agent.buf[1] = 1
         self.ctl.stop.set()
         self.buttons()
         self.status.setText("停止中 · 等待在途页面结束，进度逐件保存")
 
+    def exit_all(self):
+        self.quit_all = True
+        self.close()
+        if not self.closing:
+            self.quit_all = False
+
     def closeEvent(self, e):
+        if self.agent.buf is not None and self.tray.isVisible() and not self.quit_all and not self.closing:
+            e.ignore()
+            self.hide()
+            self.tray.showMessage("StockWatch", "已留在托盘运行。要完全关闭，请右键选择退出工作台与守护。")
+            return
         if getattr(self, "discovery", None) is not None:
             self.discovery.stop()
         if self.managing:
@@ -1080,6 +1104,8 @@ class Window(QMainWindow):
                 self.stop()
             return
         self.clock.stop()
+        if self.agent.buf is not None:
+            self.agent.buf[2] = 1
         self.tray.hide()
         self.db.conn.close()
         e.accept()
@@ -1207,6 +1233,8 @@ class Window(QMainWindow):
                 if not self.ctl.stop.is_set() and not self.ctl.pause.is_set():
                     self.status.setText(v)
             elif k == "end":
+                if self.agent.buf is not None:
+                    self.agent.buf[0] = 0
                 if self.parameters.get("live") and not v.startswith(("已停止 ·", "本轮结束 ·")):
                     self.agent.locked = True
                 self.managing = False
@@ -1251,6 +1279,21 @@ def main():
     OUT.mkdir(exist_ok=True)
     if getattr(sys, "frozen", False) and sys.argv[1:2] == ["--install-update"]:
         return updater.installer(UPDATES, VERSION, sys.argv[2:])
+    import guardian
+    child = sys.argv[1:2] == ["--workbench"]
+    if child:
+        if not os.environ.get(guardian.CHANNEL):
+            return 1
+        del sys.argv[1]
+    elif (getattr(sys, "frozen", False) and sys.platform=="win32" and
+          sys.argv[1:] not in (["--self-check"],["--check-chrome"])):
+        leader = QLockFile(str(DATA / "guardian.lock"))
+        leader.setStaleLockTime(0)
+        if not leader.tryLock(100):
+            if "--tray" not in sys.argv:
+                (DATA / "show").touch()
+            return 0
+        return guardian.run(sys.argv[1:])
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)

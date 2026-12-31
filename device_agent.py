@@ -1,5 +1,6 @@
 """Opt-in, outbound-only CD device control. All actions run on the Qt thread."""
 import queue
+import os
 import secrets
 import socket
 import threading
@@ -10,6 +11,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import live
+import guardian
 import preferences
 import store
 
@@ -28,6 +30,16 @@ class Agent:
 
     def __init__(self, w, version):
         self.w, self.version = w, version
+        name = os.environ.pop(guardian.CHANNEL, None)
+        self.buf = guardian.memory(name) if name else None
+        w.autorun.setVisible(bool(name))
+        if name:
+            w.autorun.setToolTip("当前 Windows 用户登录后启动守护进程，在托盘待命")
+            try:
+                w.autorun.setChecked(guardian.startup())
+                w.autorun.clicked.connect(self.startup)
+            except OSError:
+                w.autorun.setEnabled(False)
         self.marker = store.DATA / "device-center"
         self.session = secrets.token_hex(16)
         self.out = queue.Queue()
@@ -45,8 +57,57 @@ class Agent:
         w.remote.setToolTip("允许已配对的 CD 服务器查看本机状态、配置和启停正式盘点")
         w.remote.clicked.connect(self.toggle)
         self.timer = QTimer(w)
-        self.timer.timeout.connect(self.poll)
+        self.timer.timeout.connect(self.exchange if name else self.poll)
         self.timer.start(500)
+        if name:
+            initial = guardian.read(self.buf, guardian.DOWN) or {}
+            resume = initial.get("resume")
+            if resume:
+                self.locked = True
+                QTimer.singleShot(0, lambda: self.recover(resume))
+
+    def startup(self, enabled):
+        try:
+            guardian.startup(enabled)
+        except (ValueError,OSError) as e:
+            self.w.autorun.setChecked(not enabled)
+            QMessageBox.warning(self.w, "登录自启", str(e))
+
+    def recover(self, resume):
+        if resume.get("config") and self.w.remote.isChecked() and self.host == resume.get("host"):
+            try:
+                if store.server_host() == self.host:
+                    self.locked = False
+                    result = self.apply(dict(session=self.session,action="start",config=resume["config"],job=0))
+                    if result=="已执行":
+                        guardian.log("已重新启动持续盘点，重新核验 CD 和配送地区")
+                        return
+            except Exception:
+                pass
+        self.locked = True
+        self.w.status.setText("工作台已恢复，之前任务需要本机检查，请确认后手动启动")
+
+    def exchange(self):
+        w = self.w
+        now = time.monotonic()
+        data = guardian.read(self.buf, guardian.DOWN) or {}
+        valid = 0 <= now-data.get("at",-100) < 5
+        enabled = w.remote.isChecked()
+        if enabled:
+            status = data.get("network","连接中") if valid else "守护失联"
+            w.remote.setText("设备中心 · "+status)
+        request = data.get("request") if valid and enabled else None
+        if request and request["until"]>now:
+            cmd = request["cmd"]
+            if cmd["session"]==self.session and cmd["id"]!=(self.ack or {}).get("id"):
+                self.ack = dict(id=cmd["id"],result="执行失败")
+                try:
+                    if store.server_host()==self.host:
+                        self.ack["result"]=self.apply(cmd)
+                except Exception:
+                    w.logbox.appendPlainText("设备中心指令执行失败")
+        guardian.write(self.buf, guardian.UP, dict(at=now,host=self.host if enabled else "",
+                                                   payload=self.snapshot()))
 
     def toggle(self, enabled):
         self.session = secrets.token_hex(16)

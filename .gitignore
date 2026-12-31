@@ -34,3 +34,5 @@
 
 !/device_agent.py
 !/test_device_agent.py
+!/guardian.py
+!/test_guardian.py

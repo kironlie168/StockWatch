@@ -321,6 +321,13 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     gate = asyncio.Lock()
     # None means the new tab has not yet passed the first page guard.
     readers = {}
+    outstanding = set()
+    guard_memory = getattr(ctl, "guard_memory", None)
+
+    def recovery_point():
+        if guard_memory is not None:
+            guard_memory[0] = int(not outstanding and not cfg["limit"] and not speed.recovering
+                                  and not speed.faults and not ctl.stop.is_set() and not ctl.pause.is_set())
     provisional = set()
 
     def disconnected():
@@ -397,6 +404,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
 
     def stop(s):
         nonlocal halt
+        if guard_memory is not None:
+            guard_memory[0] = 0
         ctl.stop.set()
         if not halt:
             halt = s
@@ -404,6 +413,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             log(s)
 
     def backoff(reason):
+        if guard_memory is not None:
+            guard_memory[0] = 0
         speed.fault(reason)
         if speed.faults > len(BACKOFF):
             stop("未恢复期间异常达到 5 次，停止领取并等待人工检查")
@@ -487,6 +498,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         pause_generation = ctl.pause.generation
                         speed.interrupt()
                     attempt_generation = speed.generation
+                    outstanding.add(i)
+                    if guard_memory is not None:
+                        guard_memory[0] = 0
                     try:
                         ans = await asyncio.to_thread(
                             client.call,
@@ -507,6 +521,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             stop("领取结果不明，已停止领取，等待 CD 回收可能已派发的任务 · " + runner.short(exc))
                             return
                         claim_failures += 1
+                        outstanding.discard(i)
                         if claim_failures > 3:
                             stop("CD 领取重试 3 次仍未成功，已停止领取")
                             return
@@ -531,6 +546,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         if not waiting:
                             log(reason + " · 自动待机，保留浏览器")
                         waiting = True
+                        outstanding.discard(i)
+                        if not ans.get("paused"):
+                            recovery_point()
                         pace.next = max(pace.next, time.monotonic() + delay)
                         emit("standby", (reason, pace.next))
                         continue
@@ -663,6 +681,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     )
                 done += int(r["result"] != "error")
                 emit("row", (key, r))
+                outstanding.discard(i)
+                if r["result"] != "error" and not uncertain:
+                    recovery_point()
                 while attention and ctl.pause.is_set() and not ctl.stop.is_set():
                     if not ctx.browser.is_connected():
                         stop("Chrome 已关闭")
