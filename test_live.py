@@ -380,8 +380,32 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.run_live(None, 10, rpm=22), [])
             call.assert_called_once()
 
+    async def test_early_overlap_bounded_and_paced(self):
+        starts = []
+        self.pace.interval = .055
+        second = asyncio.Event()
+        async def guarded(page, a, *args, on_ready, on_early):
+            starts.append(time.monotonic())
+            n = len(starts)
+            on_early()
+            if n == 1:
+                await asyncio.wait_for(second.wait(), 1)
+                await asyncio.sleep(.09)
+                self.assertEqual(len(starts), 2)
+            if n == 2:
+                second.set()
+                await asyncio.sleep(.15)
+            on_ready()
+            return dict(fake(a), shipper="Amazon")
+        with patch.object(lab, "one", guarded):
+            rows = await self.run_live(guarded, 3, rpm=22)
+        self.assertEqual(len(rows), 3)
+        self.assertGreaterEqual(starts[1]-starts[0], .055)
+        self.assertGreaterEqual(starts[2]-starts[1], .15)
+        self.assertEqual(sum("overlap" in r["stages"] for _,_,r in rows), 2)
+
     async def test_high_gear_waits_for_initial_guard(self):
-        async def guarded(page, a, *args, on_ready):
+        async def guarded(page, a, *args, on_ready, on_early):
             await asyncio.sleep(.03)
             raise lab.Halt("HTTP 429")
         with patch.object(lab, "one", guarded):
@@ -392,7 +416,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_preparation_overlaps_only_blank_tab_and_preserves_spacing(self):
         starts = []
         self.pace.interval = .055
-        async def guarded(page, a, *args, on_ready):
+        async def guarded(page, a, *args, on_ready, on_early):
             starts.append(time.monotonic())
             await asyncio.sleep(.08)
             self.assertEqual(self.c.claimed, len(starts))
@@ -415,7 +439,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_high_gear_guard_stops_prepared_lane(self):
         self.pace.interval = .05
-        async def guarded(page, a, *args, on_ready):
+        async def guarded(page, a, *args, on_ready, on_early):
             await asyncio.sleep(.08)
             raise lab.Halt("HTTP 429")
         with patch.object(lab, "one", guarded):

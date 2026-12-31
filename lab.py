@@ -119,12 +119,39 @@ async def guard(page, status, postal=True, *, check_missing=False):
     return title
 
 
-async def navigate(p, url):
+async def early_product_check(p, url, res, release):
+    # A positive signal only schedules work. Never extract an offer here.
+    if (not res or res.status != 200 or res.request.redirected_from
+            or res.url != url or p.url != url or not product_id(url)):
+        return
+    try:
+        handle = await p.wait_for_function("""() =>
+            performance.getEntriesByType('navigation')[0]?.domContentLoadedEventStart > 0 ||
+            (document.title.trim() && document.querySelector('#productTitle')?.textContent.trim()
+             && document.querySelector('#glow-ingress-line2')?.textContent.includes('93120'))""",
+            polling=90, timeout=3000)
+        await handle.dispose()
+        if p.url != url or not await p.evaluate("""asin => {
+            const id = document.querySelector('#ASIN')?.value;
+            return (!id || id === asin) && !!document.querySelector('#productTitle')?.textContent.trim()
+                && performance.getEntriesByType('navigation')[0]?.domContentLoadedEventStart === 0;
+        }""", product_id(url)):
+            return
+        title = await guard(p, 200, True)
+        if p.url == url and title.strip() and not re.search(
+                "404|introuvable|non trouvee|not found", plain(title)):
+            release()
+    except PageTimeout:
+        return  # No early signal. The normal document check remains mandatory.
+
+
+async def navigate(p, url, *, early=None):
     # Some pages are initially accepted (202) and navigate again on their own.
     # Never parse a 202 body or retry a login, a challenge or throttled response.
     import asyncio
 
     responses = asyncio.Queue()
+    res = None
 
     def main_document(res):
         if res.request.is_navigation_request() and res.frame == p.main_frame:
@@ -133,7 +160,21 @@ async def navigate(p, url):
     p.on("response", main_document)
     try:
         try:
-            res = await p.goto(url, wait_until="domcontentloaded", timeout=45000)
+            if early is None:
+                res = await p.goto(url, wait_until="domcontentloaded", timeout=45000)
+            else:
+                async with asyncio.timeout(45):
+                    res = await p.goto(url, wait_until="commit", timeout=45000)
+                    if res and res.status in PROTECTED_HTTP:
+                        raise Halt(f"HTTP {res.status}，已停止访问")
+                    count = responses.qsize()
+                    if res and res.status == 200 and responses.qsize() == 1:
+                        await early_product_check(p, url, res, early)
+                    await p.wait_for_load_state("domcontentloaded", timeout=45000)
+                    if res and res.status != 202 and responses.qsize() != count:
+                        # Do not use the old response status for a replacement document.
+                        await guard(p, 200, False)
+                        raise ItemIssue("商品文档在初检期间发生变化，需重新核验")
         except PageTimeout as exc:
             if product_id(url) and responses.empty():
                 raise ItemIssue("商品页未响应，读取超时") from exc
@@ -174,7 +215,12 @@ async def navigate(p, url):
                         raise ItemIssue("商品页跳转未完成，需重新核验")
                     raise Halt("页面跳转未完成")
                 return next_doc
-    except (TimeoutError, PageTimeout):
+    except (TimeoutError, PageTimeout) as exc:
+        if early and res is None and responses.empty():
+            raise ItemIssue("商品页未响应，读取超时") from exc
+        if early and res and res.status == 200:
+            await guard(p, 200, False)
+            raise ItemIssue("商品页加载超时") from exc
         raise Halt("页面加载或验证未完成，已停止访问")
     finally:
         p.remove_listener("response", main_document)
@@ -388,7 +434,7 @@ async def confirmed_missing(p, task, res, title):
     return dict(row, readPath=f"商品页核验 HTTP {res.status}")
 
 
-async def one(p, a, days, detail=False, *, on_ready=None):
+async def one(p, a, days, detail=False, *, on_ready=None, on_early=None):
     # Monitor later top-level navigations too, including those during a re-read.
     blocked = []
     def response(res):
@@ -397,7 +443,11 @@ async def one(p, a, days, detail=False, *, on_ready=None):
             blocked.append(res.status)
     p.on("response", response)
     try:
-        return await read_product(p, a, days, detail, on_ready=on_ready)
+        def early():
+            if not blocked:
+                on_early()
+        return await read_product(p, a, days, detail, on_ready=on_ready,
+                                  early=early if on_early else None)
     except (PageError, ItemIssue) as exc:
         # A failed navigation may leave a login/challenge document visible.
         # Keep its protection even if Chromium also reports a load failure.
@@ -415,8 +465,9 @@ async def one(p, a, days, detail=False, *, on_ready=None):
             raise Halt(f"HTTP {blocked[0]}，已停止访问")
 
 
-async def read_product(p, a, days, detail=False, *, on_ready=None):
-    res = await navigate(p, BASE + "/dp/" + a + "?psc=1")
+async def read_product(p, a, days, detail=False, *, on_ready=None, early=None):
+    url = BASE + "/dp/" + a + "?psc=1"
+    res = await navigate(p, url, early=early) if early else await navigate(p, url)
     status = res.status if res else 0
     if not status or status in TRANSIENT_HTTP:
         raise ItemIssue(f"商品页临时加载失败 · HTTP {status}" if status else "商品页无响应")

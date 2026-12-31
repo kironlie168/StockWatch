@@ -14,7 +14,7 @@ SLOW_PAGE = 8
 STAGES = {
     "queue": "通道排队", "pace": "调度等待", "guardWait": "其中等前页初检",
     "prepare": "提前建空页", "claim": "领取往返", "tab": "领取后建页",
-    "guard": "导航及初检", "read": "商品读取与判定", "report": "回传往返",
+    "guard": "导航及初检", "overlap": "提前放行至复检", "read": "商品读取与判定", "report": "回传往返",
     "total": "领取至回传", "interval": "全机开页间隔",
 }
 
@@ -321,6 +321,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     gate = asyncio.Lock()
     # None means the new tab has not yet passed the first page guard.
     readers = {}
+    provisional = set()
 
     def disconnected():
         return hasattr(ctx, "browser") and not ctx.browser.is_connected()
@@ -348,19 +349,35 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             stages["interval"] = opened - last_open
         last_open = opened
         pace.next = max(pace.next, opened + pace.interval)
-        def ready():
+        def early():
+            if (provisional or speed.recovering or speed.rate < 20 or ctl.pause.is_set()
+                    or ctl.stop.is_set() or disconnected()):
+                return
+            provisional.add(i)
             stages["guard"] = time.monotonic() - opened
+            readers[i] = opened
+            pace.notify()
+
+        def ready():
+            if i in provisional:
+                provisional.discard(i)
+                stages["overlap"] = time.monotonic() - opened - stages["guard"]
+            else:
+                stages["guard"] = time.monotonic() - opened
             readers[i] = opened
             pace.notify()
         try:
             if read is lab.one:
+                if speed.rate >= 20 and cfg["slots"] >= 3 and not speed.recovering:
+                    return await read(page, asin, days, True, on_ready=ready, on_early=early)
                 return await read(page, asin, days, True, on_ready=ready)
             ready()
             return await read(page, asin, days, True)
         finally:
+            provisional.discard(i)
             elapsed = time.monotonic() - opened
             if "guard" in stages:
-                stages["read"] = elapsed - stages["guard"]
+                stages["read"] = elapsed - stages["guard"] - stages.get("overlap", 0)
             else:
                 stages["guard"] = elapsed
 

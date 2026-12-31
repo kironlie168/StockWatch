@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "3.3.4"
+VERSION = "3.3.5"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -805,6 +805,7 @@ class Window(QMainWindow):
             "claim": "含 CD 网络与服务处理",
             "tab": "已提前准备好时接近零",
             "guard": "从开始访问到通过初检或中断",
+            "overlap": "仅统计提前放行的页面，包含等待文档解析和再次检查的时间",
             "read": "含页面稳定、完整读取及判定",
             "report": "含回传重试",
             "total": "不含排队、调度和提前建页",
