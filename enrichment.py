@@ -1,4 +1,4 @@
-"""CD Amazon.fr enrichment protocol. One active lease per shop."""
+"""CD Amazon.fr enrichment protocol. One lease per claimed item."""
 import re
 import store
 from amazon_fr import parse_detail

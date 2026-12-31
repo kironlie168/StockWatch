@@ -88,6 +88,67 @@ class Attributes(unittest.IsolatedAsyncioTestCase):
             finally:
                 await ctx.close()
 
+    async def test_identity_changes(self):
+        import lab
+        from unittest.mock import AsyncMock
+        from types import SimpleNamespace
+        task = dict(asin=A, id=0, lease="test", deliveryDays=5)
+        target = "Z9DEMO0002"
+        page = SimpleNamespace(url=URL)
+        async def change():
+            page.url = URL + "?private=123"
+            return "<title>discard this</title>"
+        async def content():
+            return await change() if page.url == URL else HTML
+        page.content = content
+        with (patch.object(lab, "guard", return_value="Test"),
+              patch.object(e, "parse_detail", side_effect=lambda *a,**k:parse_detail(*a,today=DAY,**k))):
+            row = await lab.snapshot(page, task, attributes=True)
+            self.assertEqual(row["price"], 19.99)
+            self.assertEqual(row["addressCheck"], "网址参数变化")
+            page.url = URL.replace(A, target)
+            page.content = AsyncMock(return_value=HTML.replace(A, target))
+            row = await lab.snapshot(page, task, attributes=True)
+            await lab.verify_redirect(page, task, row)
+            data = e.payload(task, row)
+            self.assertTrue(data["asinRedirect"] and data["itemError"])
+            self.assertEqual(data["observed"], target)
+            page.url = URL
+            page.content = AsyncMock(return_value=HTML)
+            with self.assertRaises(lab.ItemIssue):
+                await lab.verify_redirect(page, task, row)
+
+    async def test_attribute_read_rechecks_final_page(self):
+        import lab
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        target = "Z9DEMO0002"
+        page = SimpleNamespace(url=URL, wait_for_load_state=AsyncMock(), content=AsyncMock())
+        with (patch.object(lab, "guard", return_value="Test"),
+              patch.object(lab, "navigate", return_value=SimpleNamespace(status=200)),
+              patch.object(lab.asyncio, "sleep", new_callable=AsyncMock) as delay,
+              patch.object(e, "parse_detail", side_effect=lambda *a,**k:parse_detail(*a,today=DAY,**k))):
+            async def params(seconds):
+                page.url = URL + "?changed=1"
+            delay.side_effect = params
+            page.content.return_value = HTML
+            row = await lab.read_product(page, A, 5, attributes=True)
+            self.assertEqual((row["result"], row["observed"]), ("ok", A))
+            self.assertIn("同一 ASIN", row["addressCheck"])
+            delay.side_effect = None
+            page.url = URL.replace(A, target)
+            page.content.side_effect = [HTML.replace(A, target)] * 2
+            row = await lab.read_product(page, A, 5, attributes=True)
+            self.assertTrue(row["asinRedirect"] and row["itemError"])
+            self.assertEqual(row["observed"], target)
+            page.content.side_effect = [HTML.replace(A, target), HTML]
+            with self.assertRaises(lab.ItemIssue):
+                await lab.read_product(page, A, 5, attributes=True)
+            page.content.side_effect = None
+            page.content.return_value = '<form action="/errors/validateCaptcha"></form>'
+            with self.assertRaises(lab.Halt):
+                await lab.read_product(page, A, 5, attributes=True)
+
     def test_failure(self):
         t = e.Queue(Gateway()).call("claim", {})["task"]
         with self.assertRaises(ValueError):

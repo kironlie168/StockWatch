@@ -509,6 +509,18 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse({"price", "pageMissing", "asinRedirect"} & first.keys())
         self.assertEqual(rows[0][2]["ack"], "已退回队列")
 
+    async def test_one_transient_retry_same_lease(self):
+        calls = []
+        async def read(page, a, *args):
+            calls.append(a)
+            if len(calls) == 1:
+                raise lab.ItemIssue("商品页临时加载失败 · HTTP 502")
+            return dict(fake(a), shipper="Amazon")
+        await self.run_live(read, 1)
+        self.assertEqual(calls, ["B000000001"] * 2)
+        self.assertEqual((self.c.claimed, len(self.c.receipts)), (1, 1))
+        self.assertEqual(self.c.receipts[0]["result"], "ok")
+
     async def test_browser_error_policy(self):
         for reason in ("net::ERR_FAILED at https://www.amazon.fr/dp/B01DEFB65K?psc=1",
                        "net::ERR_EMPTY_RESPONSE", "net::ERR_UNEXPECTED_NEW_CODE",

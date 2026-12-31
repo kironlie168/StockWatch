@@ -593,10 +593,44 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     if page is None or page.is_closed():
                         page = await asyncio.wait_for(ctx.new_page(), 20)
                     stages["tab"] = time.monotonic() - tab_start
-                    r = await asyncio.wait_for(
-                        open_product(i, page, a, t["deliveryDays"], stages),
-                        min(65, max(1, deadline - time.monotonic() - 15)),
-                    )
+                    for attempt in range(2):
+                        try:
+                            r = await asyncio.wait_for(
+                                open_product(i, page, a, t["deliveryDays"], stages),
+                                min(65, max(1, deadline - time.monotonic() - 15)),
+                            )
+                            break
+                        except lab.ItemIssue as exc:
+                            # Only explicit transient document failures. Never replay
+                            # a challenge, uncertain identity, transport or CD error.
+                            if attempt or not str(exc).startswith((
+                                "商品页临时加载失败", "商品页未响应", "商品页无响应",
+                                "商品页加载超时", "商品文档在初检期间发生变化",
+                                "商品页跳转未完成",
+                            )):
+                                raise
+                            readers.pop(i, None)
+                            pace.notify()
+                            def cancel_retry():
+                                return (disconnected() or ctl.pause.is_set() or ctl.stop.is_set()
+                                        or speed.generation != attempt_generation
+                                        or pause_generation != ctl.pause.generation
+                                        or time.monotonic() >= deadline - 30)
+                            if cancel_retry():
+                                raise
+                            # Reserve another slot under the same rate and concurrency
+                            # limits, with enough lease time left for one report.
+                            pace.next = max(pace.next, time.monotonic() + 2)
+                            try:
+                                async with asyncio.timeout(min(15, deadline - time.monotonic() - 30)):
+                                    async with gate:
+                                        if not await pace.enter(ctl, can_open, cancelled=cancel_retry):
+                                            raise exc
+                                        readers[i] = None
+                            except TimeoutError:
+                                raise exc
+                            log(f"{a} · {runner.short(exc)} · 原任务重试一次")
+                            stages["firstAttempt"] = time.monotonic() - started
                     if r.get("asin") != a:
                         raise lab.ItemIssue("商品编号不匹配")
                 except Exception as exc:

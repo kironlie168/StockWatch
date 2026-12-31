@@ -345,7 +345,22 @@ def navigating(exc):
                                        "Cannot find context with specified id"))
 
 
-async def snapshot(p, task):
+def inspect_attributes(task, url, html, title):
+    import enrichment
+    row = enrichment.parse(task["asin"], url, html, title, task["deliveryDays"])
+    if row.get("stop"):
+        raise Halt(row["stop"])
+    if row.get("retry"):
+        # Only reuse the inventory identity proof, never its price or availability.
+        identity, stop = inspect_page(task, url, html, title)
+        if stop:
+            raise Halt(identity["note"])
+        if identity.get("asinRedirect"):
+            return dict(identity, itemError=True, label="ASIN 跳转"), False
+    return row, False
+
+
+async def snapshot(p, task, *, attributes=False):
     change = ""
     for attempt in range(2):
         url = p.url
@@ -354,9 +369,12 @@ async def snapshot(p, task):
             if p.url == url:
                 html = await p.content()
                 if p.url == url:
-                    row, stop = await asyncio.to_thread(inspect_page, task, url, html, title)
+                    reader = inspect_attributes if attributes else inspect_page
+                    row, stop = await asyncio.to_thread(reader, task, url, html, title)
                     if stop:
                         raise Halt(row["note"])
+                    if attributes:
+                        await guard(p, 200)
                     if p.url == url:
                         if change:
                             row["addressCheck"] = change
@@ -465,6 +483,15 @@ async def one(p, a, days, detail=False, *, on_ready=None, on_early=None, attribu
             raise Halt(f"HTTP {blocked[0]}，已停止访问")
 
 
+async def verify_redirect(p, task, row):
+    if row.get("asinRedirect"):
+        await asyncio.sleep(1)
+        second = await snapshot(p, task)
+        if not second.get("asinRedirect") or any(row.get(k)!=second.get(k)
+                for k in ("observed","url","selectedAsin","mediaAsin")):
+            raise ItemIssue("ASIN 跳转二次核验未通过，等待重试")
+
+
 async def read_product(p, a, days, detail=False, *, on_ready=None, early=None, attributes=False):
     url = BASE + "/dp/" + a + "?psc=1"
     res = await navigate(p, url, early=early) if early else await navigate(p, url)
@@ -484,19 +511,16 @@ async def read_product(p, a, days, detail=False, *, on_ready=None, early=None, a
     if attributes:
         if missing:
             return dict(row, asin=a, itemError=True, label="商品页不存在", result="empty", note="法国站商品页不存在")
-        import enrichment
         await p.wait_for_load_state("load", timeout=45000)
-        url = p.url
+        initial = p.url
         for delay in (1.5, 2, 4):
             await asyncio.sleep(delay)
-            heading = await guard(p, 200)
-            html = await p.content()
-            row = await asyncio.to_thread(enrichment.parse, a, url, html, heading, days)
-            await guard(p, 200)
-            if p.url != url:
-                raise ItemIssue("补属性读取期间地址变化")
-            if row.get("stop"):
-                raise Halt(row["stop"])
+            row = await snapshot(p, task, attributes=True)
+            if initial != p.url and product_id(initial) == product_id(p.url) == a:
+                row.setdefault("addressCheck", "同一 ASIN 网址变化")
+            if row.get("asinRedirect"):
+                await verify_redirect(p, task, row)
+                break
             if not row.get("retry") and not row.get("itemError"):
                 break
         if row.get("retry"):
@@ -518,12 +542,7 @@ async def read_product(p, a, days, detail=False, *, on_ready=None, early=None, a
         row["readPath"] = "完整读取"
     elif not missing:
         row["readPath"] = "稳定快读"
-    if row.get("asinRedirect"):
-        await asyncio.sleep(1)
-        second = await snapshot(p, task)
-        if not second.get("asinRedirect") or any(row.get(k)!=second.get(k)
-                for k in ("observed","url","selectedAsin","mediaAsin")):
-            raise ItemIssue("ASIN 跳转二次核验未通过，等待重试")
+    await verify_redirect(p, task, row)
     note = row.get("note", "")
     result = {"ok": "合格", "late": "配送超时", "empty": "缺货", "error": "待复核"}[
         row["result"]
