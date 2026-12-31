@@ -18,7 +18,7 @@ import live
 import store
 
 RANGES = {
-    "attr_speed": (1, live.MAX_RPM, 10), "attr_limit": (0, 10000, 0),
+    "attr_slots": (1, 6, 1), "attr_speed": (1, live.MAX_RPM, 10), "attr_limit": (0, 10000, 0),
     "channels": (1, 6, 1), "limit": (0, 10000, 0), "speed": (1, live.MAX_RPM, 10),
     "slots": (1, 8, 4), "rpm": (1, 60, 12), "days": (1, 60, 5),
     "recycle": (5, 250, 40), "sample": (1, 10000, 50),
@@ -45,6 +45,8 @@ def read_settings(path):
     for k, (lo, hi, _) in RANGES.items():
         if type(raw.get(k)) is int and lo <= raw[k] <= hi:
             cfg[k] = raw[k]
+    if "attr_slots" not in raw and cfg["attr_speed"] in live.PRESETS.values():
+        cfg["attr_slots"] = live.preset_slots(list(live.PRESETS.values()).index(cfg["attr_speed"]))
     if raw.get("mode") in ("手动测试", "运营池对照", "正式盘点", "补亚马逊属性"):
         cfg["mode"] = raw["mode"]
     elif connected():
@@ -192,7 +194,7 @@ class Preferences(QDialog):
         form = section("正式盘点", "各通道共用每分钟上限。设置在下次启动任务时生效。")
         field("shop", "默认店铺", ["CD1", "CD2"])
         channels = field("channels", "并发通道", unit=" 路")
-        def task_gear(attributes):
+        def task_gear(attributes, slots):
             gear = QComboBox()
             gear.addItems([f"{name}   ·   每分钟 {n} 件" for name, n in live.PRESETS.items()] + ["自定义"])
             form.addRow("速度档位", gear)
@@ -207,27 +209,25 @@ class Preferences(QDialog):
             def update():
                 n = speed.value()
                 gear.blockSignals(True)
-                gear.setCurrentIndex(live.gear_index(n, 1 if attributes else channels.value(), attributes))
+                gear.setCurrentIndex(live.gear_index(n, slots.value(), attributes))
                 gear.blockSignals(False)
                 note.setText(f"起步 {live.start_rate(n)} 件/分，间隔至少 {60/n:.1f} 秒。异常后连续正常 5 分钟再逐步提速。")
 
             def choose(i):
                 if 0 <= i < len(rates):
-                    if not attributes:
-                        channels.setValue(live.preset_slots(i))
+                    slots.setValue(live.preset_slots(i))
                     speed.setValue(rates[i])
                     update()
                 else:
                     speed.setFocus()
                     speed.selectAll()
             speed.valueChanged.connect(update)
-            if not attributes:
-                channels.valueChanged.connect(update)
+            slots.valueChanged.connect(update)
             gear.currentIndexChanged.connect(choose)
             update()
             return gear
 
-        self.inventory_gear = task_gear(False)
+        self.inventory_gear = task_gear(False, channels)
 
         form = section("本地测试", "手动测试与运营池对照均不回传。对照模式使用店铺的配送时效。")
         field("slots", "并发通道", unit=" 路")
@@ -303,8 +303,8 @@ class Preferences(QDialog):
         folder = QPushButton("打开本机数据目录")
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(store.ROOT))))
         form.addRow(folder)
-        form = section("补亚马逊属性", "与盘点共用档位模板，独立保存速度和件数。每店单路执行，速度为上限。")
-        self.attribute_gear = task_gear(True)
+        form = section("补亚马逊属性", "与盘点共用档位模板，独立保存速度和件数。所有通道共享速度上限。")
+        self.attribute_gear = task_gear(True, field("attr_slots", "并发通道", unit=" 路"))
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.setObjectName("warn")

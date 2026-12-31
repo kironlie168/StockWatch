@@ -22,7 +22,7 @@ def validate_config(c):
     for k, low, high in (("slots", 1, 6), ("rpm", 1, 22), ("limit", 0, 10000)):
         if type(c.get(k)) is not int or not low <= c[k] <= high:
             raise ValueError("盘点参数无效")
-    if c.get("kind", "inventory") not in ("inventory","attributes") or (c.get("kind") == "attributes" and c["slots"] != 1):
+    if c.get("kind", "inventory") not in ("inventory","attributes"):
         raise ValueError("任务类型或通道无效")
     return c["shop"], c["slots"], c["rpm"], c["limit"]
 
@@ -160,10 +160,10 @@ class Agent:
             config["kind"] = "attributes"
         profiles = dict(
             inventory=dict(slots=w.cfg["channels"], rpm=w.cfg["speed"], limit=w.cfg["limit"]),
-            attributes=dict(slots=1, rpm=w.cfg["attr_speed"], limit=w.cfg["attr_limit"]))
+            attributes=dict(slots=w.cfg["attr_slots"], rpm=w.cfg["attr_speed"], limit=w.cfg["attr_limit"]))
         presets = [dict(name=name, rpm=rpm, slots=live.preset_slots(i))
                    for i, (name, rpm) in enumerate(live.PRESETS.items())]
-        return dict(profiles=profiles, presets=presets, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
+        return dict(profiles=profiles, presets=presets, parallelAttributes=True, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
                     state=self.state(), job=w.j if active else 0, ack=self.ack,
                     config=config,
                     cpu=round(psutil.cpu_percent()), memory=round(psutil.virtual_memory().percent),
@@ -188,7 +188,7 @@ class Agent:
             w.live_limit.setValue(limit)
             cfg = dict(w.cfg, shop=shop, mode=w.mode.currentText())
             if attributes:
-                cfg.update(attr_speed=rpm, attr_limit=limit)
+                cfg.update(attr_slots=slots, attr_speed=rpm, attr_limit=limit)
             else:
                 cfg.update(channels=slots, speed=rpm, limit=limit)
             preferences.save_settings(w.settings, cfg)

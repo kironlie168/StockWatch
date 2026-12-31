@@ -20,6 +20,35 @@ class Gateway:
 
 
 class Attributes(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel(self):
+        issued, received = [], []
+        class Parallel(Gateway):
+            def call(self, op, body):
+                reply = super().call(op,body)
+                if op == "claim":
+                    assert body["parallelism"] == 3
+                    issued.append("B%09d" % len(issued))
+                    reply["task"].update(asin=issued[-1],lease="%032x" % len(issued))
+                else:
+                    received.append(body["asin"])
+                return reply
+        db = store.History(":memory:")
+        self.addCleanup(db.conn.close)
+        j = live.create(db, "CD2", dict(cfg, slots=3, attributes=True, rpm=22), 3)
+        async def read(page, a, days, detail):
+            while len(issued)<3:
+                await asyncio.sleep(.01)
+            await asyncio.sleep((2-issued.index(a))*.15)
+            return dict(asin=a,observed=a,stock=True,delivery=True,price=10,shipper="Amazon",
+                        title=a,image="img",result="ok",note="")
+        pace=runner.Pace(22)
+        pace.interval=.02
+        with patch.object(runner,"Pace",return_value=pace):
+            await asyncio.wait_for(live.pump(db,j,runner.Control(),lambda *a:None,BrowserCtx(),e.Queue(Parallel()),read),14)
+        self.assertEqual(len(issued),3)
+        self.assertEqual(received,issued[::-1])
+        self.assertEqual(len(db.rows(j)),3)
+
     async def test_workflow(self):
         api = Gateway()
         q = e.Queue(api)
@@ -27,7 +56,7 @@ class Attributes(unittest.IsolatedAsyncioTestCase):
         db = store.History(":memory:")
         self.addCleanup(db.conn.close)
         job = live.create(db, "CD2", dict(cfg, slots=3, attributes=True, rpm=10), 1)
-        self.assertEqual(db.config(job)["slots"], 1)
+        self.assertEqual(db.config(job)["slots"], 3)
         async def read(page, asin, days, detail):
             with patch.object(e, "parse_detail", side_effect=lambda *a,**k:parse_detail(*a,today=DAY,**k)):
                 return e.parse(asin, URL, HTML, "", days)

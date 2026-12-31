@@ -28,7 +28,7 @@ def read_limit(rate, slots):
 
 
 def preset_slots(index, attributes=False):
-    return 1 if attributes else PRESET_SLOTS[index]
+    return PRESET_SLOTS[index]
 
 
 def gear_index(rpm, slots, attributes=False):
@@ -319,8 +319,6 @@ async def report(client, t, r, deadline, on_retry=None):
 def create(db, shop, cfg, limit=0):
     if shop not in ("CD1", "CD2") or not 0 <= limit <= 10000:
         raise ValueError("参数错误")
-    if cfg.get("attributes"):
-        cfg = dict(cfg, slots=1)
     cfg = dict(cfg, light=False, live=True, shop=shop, limit=limit)
     with db.conn as c:
         return c.execute(
@@ -332,7 +330,7 @@ def create(db, shop, cfg, limit=0):
 async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     cfg = db.config(j)
     attributes = bool(cfg.get("attributes"))
-    if attributes != isinstance(client, enrichment.Queue) or (attributes and cfg["slots"] != 1):
+    if attributes != isinstance(client, enrichment.Queue):
         raise ValueError("任务类型与队列不匹配")
     gate = asyncio.Lock()
     # None means the new tab has not yet passed the first page guard.
@@ -523,7 +521,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         ans = await asyncio.to_thread(
                             client.call,
                             "claim",
-                            dict(worker=NAME, checksShipper="amazon-exact") if attributes else dict(
+                            dict(worker=NAME, checksShipper="amazon-exact", parallelism=cfg["slots"]) if attributes else dict(
                                 worker=NAME,
                                 checksShipper="amazon-exact",
                                 watchMode="持续盘点" if not cfg["limit"] else "跑完退出",

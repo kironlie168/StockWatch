@@ -23,7 +23,7 @@ class Device(unittest.TestCase):
             self.assertTrue(w.gear.isEnabled())
             for i,rpm in enumerate([10,15,18,22]):
                 w.gear.setCurrentIndex(i)
-                self.assertEqual((w.live_slots.value(),w.live_rpm.value(),w.gear.currentIndex()),(1,rpm,i))
+                self.assertEqual((w.live_slots.value(),w.live_rpm.value(),w.gear.currentIndex()),((1,2,2,3)[i],rpm,i))
             w.live_limit.setValue(12)
             w.gear.setCurrentIndex(2)
             w.mode.setCurrentIndex(2)
@@ -31,7 +31,7 @@ class Device(unittest.TestCase):
             w.mode.setCurrentIndex(3)
             self.assertEqual((w.gear.currentIndex(),w.live_limit.value()),(2,12))
             profiles=w.agent.snapshot()["profiles"]
-            self.assertEqual(profiles["attributes"],dict(slots=1,rpm=18,limit=12))
+            self.assertEqual(profiles["attributes"],dict(slots=2,rpm=18,limit=12))
             self.assertEqual(profiles["inventory"],dict(slots=3,rpm=22,limit=50))
             dialog=desk.preferences.Preferences(w,w.cfg,lambda:False)
             dialog.attribute_gear.setCurrentIndex(1)
@@ -45,9 +45,9 @@ class Device(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(desk,"DATA",Path(folder)), patch.object(
                 desk.live,"execute",new=AsyncMock(return_value="已停止 · 0")):
             w = desk.Window(store.History(":memory:"))
-            c = dict(shop="CD2",slots=1,rpm=10,limit=0,kind="attributes")
+            c = dict(shop="CD2",slots=3,rpm=22,limit=0,kind="attributes")
             with self.assertRaises(ValueError):
-                validate_config(dict(c,slots=2))
+                validate_config(dict(c,slots=7))
             original = w.cfg["channels"],w.cfg["speed"]
             self.assertEqual(w.agent.apply(dict(action="start",config=c,session=w.agent.session,job=0)), "已执行")
             w.thread.join()

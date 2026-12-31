@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.1.1"
+VERSION = "4.1.2"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -645,7 +645,8 @@ class Window(QMainWindow):
         self.gear.setCurrentIndex(live.gear_index(rpm, self.live_slots.value(), attributes))
         self.gear.blockSignals(False)
         if attributes:
-            self.conf.setText(f"补属性 · 每店单路 · {live.start_rate(rpm)} 件/分起步 · 上限 {rpm} 件/分")
+            self.idle_channels()
+            self.conf.setText(f"补属性 · {self.live_slots.value()} 路 · {live.start_rate(rpm)} 件/分起步 · 上限 {rpm} 件/分")
         elif self.mode.currentIndex() == 2:
             self.idle_channels()
             mode = ("轮流读页", "双页交错", "三页交错")[live.read_limit(rpm, self.live_slots.value()) - 1]
@@ -653,7 +654,7 @@ class Window(QMainWindow):
 
     def idle_channels(self):
         if not self.active and hasattr(self, "slotsview"):
-            self.slotsview.setRowCount(1 if self.mode.currentIndex() == 3 else self.live_slots.value() if self.mode.currentIndex() == 2 else self.cfg["slots"])
+            self.slotsview.setRowCount(self.live_slots.value() if self.mode.currentIndex() >= 2 else self.cfg["slots"])
 
     def mode_changed(self):
         i = self.mode.currentIndex()
@@ -661,12 +662,12 @@ class Window(QMainWindow):
         previous = getattr(self, "_last_mode", None)
         if previous in (2, 3) and previous != i:
             if previous == 3:
-                self.cfg.update(attr_speed=self.live_rpm.value(), attr_limit=self.live_limit.value())
+                self.cfg.update(attr_slots=self.live_slots.value(), attr_speed=self.live_rpm.value(), attr_limit=self.live_limit.value())
             else:
                 self.cfg.update(channels=self.live_slots.value(), speed=self.live_rpm.value(),
                                 limit=self.live_limit.value())
         if i == 3:
-            self.live_slots.setValue(1)
+            self.live_slots.setValue(self.cfg["attr_slots"])
             self.live_rpm.setValue(self.cfg.get("attr_speed", 10))
             self.live_limit.setValue(self.cfg.get("attr_limit", 0))
         elif previous == 3:
@@ -674,8 +675,8 @@ class Window(QMainWindow):
             self.live_rpm.setValue(self.cfg["speed"])
             self.live_limit.setValue(self.cfg["limit"])
         self._last_mode = i
-        self.live_slots.setEnabled(i != 3)
-        self.gear.setToolTip("补属性固定单路，档位只调整速度上限" if i == 3 else "盘点档位同时调整并发和速度上限")
+        self.live_slots.setEnabled(True)
+        self.gear.setToolTip("档位同时调整并发和速度上限，所有通道共享上限")
         self.idle_channels()
         if not self.busy:
             self.status.setText([
@@ -701,7 +702,7 @@ class Window(QMainWindow):
                        limit=self.live_limit.value(), speed=self.live_rpm.value(), sample=self.count.value())
         if self.mode.currentIndex() == 3:
             current.update(channels=self.cfg["channels"], limit=self.cfg["limit"], speed=self.cfg["speed"],
-                           attr_limit=self.live_limit.value(), attr_speed=self.live_rpm.value())
+                           attr_slots=self.live_slots.value(), attr_limit=self.live_limit.value(), attr_speed=self.live_rpm.value())
         dlg = preferences.Preferences(self, current, autostart, page)
         if dlg.exec():
             enabled = not self.cfg["auto_update"] and dlg.result_cfg["auto_update"]
@@ -960,7 +961,7 @@ class Window(QMainWindow):
                 QMessageBox.question(
                     self,
                     "确认补亚马逊属性" if attributes else "确认正式盘点",
-                    f"{shop} · 单路 · 上限 {cfg['rpm']} 件/分 · {qty}\n只领取补属性任务。CD 可能淘汰新品、清零或下架。" if attributes else
+                    f"{shop} · {cfg['slots']} 路 · 上限 {cfg['rpm']} 件/分 · {qty}\n只领取补属性任务。CD 可能淘汰新品、清零或下架。" if attributes else
                     f"{shop} · {cfg['slots']} 路 · {live.start_rate(cfg['rpm'])} 起步，上限 {cfg['rpm']} 件/分 · {qty}\n将领取真实任务并回传 CD，可能触发改价、补货、清零或下架。",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
@@ -970,7 +971,7 @@ class Window(QMainWindow):
                 job_id = live.create(self.db, shop, cfg, limit)
                 try:
                     if attributes:
-                        self.cfg.update(attr_speed=cfg["rpm"], attr_limit=limit, shop=shop)
+                        self.cfg.update(attr_slots=self.live_slots.value(), attr_speed=cfg["rpm"], attr_limit=limit, shop=shop)
                     else:
                         self.cfg.update(channels=cfg["slots"], speed=cfg["rpm"], limit=limit, shop=shop)
                     preferences.save_settings(self.settings, self.cfg)
