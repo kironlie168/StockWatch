@@ -146,6 +146,8 @@ class Detail(HTMLParser):
         self.no_featured = False
         self.images = []
         self.selected = set()
+        self.redirect_forms = set()
+        self.canonicals = set()
         self.challenge = False
         self.media_pairs = set()
         self.needs_option = False
@@ -158,6 +160,12 @@ class Detail(HTMLParser):
         if tag == "html":
             self.lang = a.get("lang") or ""
         key = a.get("id") or ""
+        # Hidden forms are never purchase evidence. Only corroborate a changed URL.
+        if tag == "input" and key == "ASIN" and a.get("name") == "ASIN" and a.get("type") == "hidden":
+            self.redirect_forms.add((a.get("value") or "").strip().upper())
+        if tag == "link" and a.get("rel") == "canonical" and any(t[0]=="head" for t in self.stack):
+            match = re.fullmatch(r"https://(?:www[.])?amazon[.]fr/(?:[^/?#]+/)?dp/([A-Z0-9]{10})/?", a.get("href") or "")
+            self.canonicals.add(match[1] if match else "")
         classes = (a.get("class") or "").split()
         parent = self.stack[-1][1] if self.stack else ""
         offer = self.stack[-1][2] if self.stack else ""
@@ -400,9 +408,12 @@ def parse_detail(
     target = landing.group(1)
     if target != asin:
         # Verify the landing product itself. Ignore recommendation links and query parameters.
+        media = {a for a, _ in doc.media_pairs}
+        corroborated = for_check and doc.redirect_forms == doc.canonicals == media == {target}
         if (doc.text("title") and not doc.needs_option
-                and (doc.selected or doc.detail_asins)
-                and all(not ids or ids == {target} for ids in (doc.selected, doc.detail_asins))):
+                and (doc.selected or doc.detail_asins or corroborated)
+                and all(not ids or ids == {target} for ids in
+                        (doc.selected, doc.detail_asins, media, doc.canonicals, doc.redirect_forms))):
             return dict(error="亚马逊 ASIN 跳转 · " + asin + " → " + target,
                         asinRedirect=True, observed=target, url="https://www.amazon.fr/dp/" + target)
         return dict(error="实际页面与目标 ASIN 不一致")

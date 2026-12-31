@@ -497,6 +497,12 @@ async def read_product(p, a, days, detail=False, *, on_ready=None, early=None):
         row["readPath"] = "完整读取"
     elif not missing:
         row["readPath"] = "稳定快读"
+    if row.get("asinRedirect"):
+        await asyncio.sleep(1)
+        second = await snapshot(p, task)
+        if not second.get("asinRedirect") or any(row.get(k)!=second.get(k)
+                for k in ("observed","url","selectedAsin","mediaAsin")):
+            raise ItemIssue("ASIN 跳转二次核验未通过，等待重试")
     note = row.get("note", "")
     result = {"ok": "合格", "late": "配送超时", "empty": "缺货", "error": "待复核"}[
         row["result"]

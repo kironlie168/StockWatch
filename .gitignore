@@ -31,3 +31,6 @@
 !/updater.py
 !/test_updater.py
 !/sign_update.py
+
+!/device_agent.py
+!/test_device_agent.py

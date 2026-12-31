@@ -186,7 +186,7 @@ class Client:
         self.device = hashlib.sha256(self.secret.encode()).hexdigest()
 
     def call(self, op, body):
-        if op not in ("claim", "report"):
+        if op not in ("claim", "report", "heartbeat"):
             raise ValueError("接口错误")
         req = urllib.request.Request(
             self.server + "/api/robot/" + op + "?shop=" + self.shop,
@@ -202,7 +202,7 @@ class Client:
             urllib.request.HTTPSHandler(context=self.ctx),
         )
         try:
-            with opener.open(req, timeout=15) as res:
+            with opener.open(req, timeout=5 if op == "heartbeat" else 15) as res:
                 result = json.load(res)
             if not isinstance(result, dict):
                 raise ValueError("服务响应异常")

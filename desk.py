@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "3.3.5"
+VERSION = "4.0.0"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -289,6 +289,8 @@ class Window(QMainWindow):
         heading = line(v)
         self.activity = label(heading, "●  就绪", "section")
         self.connection = btn(heading, "", lambda: self.options(2))
+        self.remote = QCheckBox("设备中心")
+        heading.addWidget(self.remote)
         heading.addStretch()
         self.update_btn = btn(heading, f"v{VERSION} · 检查更新", self.manual_update)
         self.update_btn.setVisible(bool(getattr(sys, "frozen", False)))
@@ -470,6 +472,8 @@ class Window(QMainWindow):
         self.connection_state()
         if settings_error:
             self.status.setText(settings_error)
+        from device_agent import Agent
+        self.agent = Agent(self, VERSION)
 
     def start_updates(self):
         self.check_timer = QTimer(self)
@@ -1012,6 +1016,8 @@ class Window(QMainWindow):
             self.status.setText("未选中有效批次，未启动盘点。请重新选择批次。")
             return
         self.cooldown = None
+        self.agent.locked = False
+        self.agent.attention = False
         self.standby = None
         self.ctl = runner.Control()
         self.ctl.interactive = True
@@ -1040,6 +1046,7 @@ class Window(QMainWindow):
 
     def pause(self):
         if self.ctl.pause.is_set():
+            self.agent.attention = False
             self.ctl.pause.clear()
             self.pausebtn.setText("暂停")
             self.status.setText("继续盘点")
@@ -1187,6 +1194,7 @@ class Window(QMainWindow):
                 else:
                     self.slots.pop(i, None)
             elif k == "attention":
+                self.agent.attention = True
                 self.pausebtn.setText("继续")
                 self.status.setText(v)
                 if not self.isVisible() and self.tray.isVisible():
@@ -1199,6 +1207,8 @@ class Window(QMainWindow):
                 if not self.ctl.stop.is_set() and not self.ctl.pause.is_set():
                     self.status.setText(v)
             elif k == "end":
+                if self.parameters.get("live") and not v.startswith(("已停止 ·", "本轮结束 ·")):
+                    self.agent.locked = True
                 self.managing = False
                 self.active = self.busy = False
                 self.idle_channels()
@@ -1224,6 +1234,7 @@ class Window(QMainWindow):
             wait = f"{left} 秒后检查 CD" if left else "等待 CD 响应"
             self.status.setText(f"{why} · {wait} · 领取到任务后自动继续")
         self.numbers()
+
 
 
 def main():
