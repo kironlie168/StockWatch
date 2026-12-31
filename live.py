@@ -397,15 +397,21 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
         nonlocal claimed, done, errors, gaps, read_errors, pause_generation, claim_failures
         nonlocal empty_polls, waiting, drained
         page = None
-        async def discard_blank():
+        async def close_tab(already_failed=False):
             nonlocal page
             blank, page = page, None
             if blank and not blank.is_closed() and not disconnected():
                 try:
-                    await blank.close()
+                    await asyncio.wait_for(blank.close(), 8)
                 except Exception as exc:
-                    if not await lost_browser(exc):
+                    if await lost_browser(exc) or blank.is_closed():
+                        return
+                    issue = lab.classify_page_error(exc)
+                    if not isinstance(issue, lab.ItemIssue):
                         raise
+                    log("标签页关闭异常 · " + runner.short(issue))
+                    if not already_failed:
+                        backoff("标签页关闭异常")
 
         try:
             while not ctl.stop.is_set():
@@ -437,7 +443,12 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         except Exception as exc:
                             if await lost_browser(exc):
                                 return
-                            raise
+                            issue = lab.classify_page_error(exc)
+                            if not isinstance(issue, lab.ItemIssue):
+                                raise
+                            log("空白页准备失败，尚未领取任务 · " + runner.short(issue))
+                            backoff("空白页准备失败")
+                            continue
                     blocked_at = None
                     def eligible():
                         nonlocal blocked_at
@@ -448,7 +459,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             blocked_at = None
                         return can_open()
                     if not await pace.enter(ctl, eligible, cancelled=disconnected):
-                        await discard_blank()
+                        await close_tab()
                         return
                     if disconnected():
                         return
@@ -470,7 +481,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             ),
                         )
                     except OSError as exc:
-                        await discard_blank()
+                        await close_tab()
                         if waiting:
                             emit("standby", None)
                             waiting = False
@@ -488,7 +499,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     stages["claim"] = time.monotonic() - started
                     t = ans["task"]
                     if t is None:
-                        await discard_blank()
+                        await close_tab()
                         if cfg["limit"]:
                             drained = True
                             return
@@ -533,24 +544,12 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     )
                     if r.get("asin") != a:
                         raise lab.ItemIssue("商品编号不匹配")
-                    if r.get("result") == "error":
-                        read_errors += 1
-                        if read_errors >= 3:
-                            read_errors = 0
-                            pace.next = max(pace.next, time.monotonic() + 300)
-                            log("连续三次读取异常，暂停新领取 5 分钟")
-                            emit("status", "连续三次读取异常，暂停新领取 5 分钟")
-                    else:
-                        read_errors = 0
                 except Exception as exc:
-                    reason = runner.short(exc)
+                    issue = lab.classify_page_error(exc)
+                    reason = runner.short(issue)
                     if await lost_browser(exc):
                         reason = "Chrome 断开，未完成读取，交由 CD 安排重试"
-                    elif isinstance(exc, (lab.ItemIssue, lab.TransportFailure, TimeoutError)):
-                        read_errors += 1
-                        if read_errors >= 3:
-                            pace.next = max(pace.next, time.monotonic() + 300)
-                            read_errors = 0
+                    elif isinstance(issue, (lab.ItemIssue, lab.TransportFailure)):
                         log(f"{a} · {reason} · 按读取异常回传，交由 CD 安排重试")
                     elif (
                         isinstance(exc, lab.Halt)
@@ -574,9 +573,15 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         asin=a,
                         result="error",
                         label="读取异常",
-                        operatorIssue=not isinstance(exc, lab.ItemIssue),
+                        operatorIssue=not isinstance(issue, lab.ItemIssue),
                         note="Python 读取异常 · " + reason,
                     )
+                read_errors = read_errors + 1 if r.get("result") == "error" else 0
+                if read_errors >= 3:
+                    read_errors = 0
+                    pace.next = max(pace.next, time.monotonic() + 300)
+                    log("连续三次读取异常，暂停新领取 5 分钟")
+                    emit("status", "连续三次读取异常，暂停新领取 5 分钟")
                 uncertain = (
                     r.get("label") == "待复核"
                     and r.get("note", "").startswith("缺项清零")
@@ -646,13 +651,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         stop("Chrome 已关闭")
                         break
                     await asyncio.sleep(0.2)
-                if page and not page.is_closed() and not disconnected():
-                    try:
-                        await page.close()
-                    except Exception as exc:
-                        if not await lost_browser(exc):
-                            raise
-                page = None
+                await close_tab(already_failed=r["result"] == "error" or uncertain)
                 if ack == "已登记下架":
                     log(f"{a} · {r['label']} · {ack} · {r['note']}")
                 elif r["result"] == "error" or "重采" in ack:

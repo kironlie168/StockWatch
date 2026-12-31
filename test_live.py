@@ -485,6 +485,54 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse({"price", "pageMissing", "asinRedirect"} & first.keys())
         self.assertEqual(rows[0][2]["ack"], "已退回队列")
 
+    async def test_browser_error_policy(self):
+        for reason in ("net::ERR_FAILED at https://www.amazon.fr/dp/B01DEFB65K?psc=1",
+                       "net::ERR_EMPTY_RESPONSE", "net::ERR_UNEXPECTED_NEW_CODE",
+                       "Page crashed", "Target page, context or browser has been closed"):
+            self.assertIsInstance(lab.classify_page_error(lab.PageError(reason)), lab.ItemIssue)
+        for code in ("ERR_CERT_DATE_INVALID", "ERR_SSL_PROTOCOL_ERROR", "ERR_PROXY_CONNECTION_FAILED",
+                     "ERR_BLOCKED_BY_ADMINISTRATOR", "ERR_NETWORK_ACCESS_DENIED"):
+            self.assertIsInstance(lab.classify_page_error(lab.PageError("net::"+code)), lab.Halt)
+        bug = ValueError("unexpected parser error")
+        self.assertIs(lab.classify_page_error(bug), bug)
+
+    async def test_overnight_failure_autoresumes_after_cooldown(self):
+        async def read(page, a, *args):
+            if self.c.claimed == 1:
+                raise lab.PageError("Page.goto: net::ERR_FAILED at https://www.amazon.fr/dp/B01DEFB65K?psc=1")
+            return dict(fake(a), shipper="Amazon")
+        task = asyncio.create_task(self.run_live(read, 2))
+        for _ in range(150):
+            if self.c.receipts:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(self.c.claimed, 1)
+        self.assertGreater(self.pace.next, time.monotonic() + 25)
+        self.assertFalse(self.ctl.stop.is_set())
+        self.pace.next = 0
+        await asyncio.wait_for(task, 3)
+        self.assertEqual([r["result"] for r in self.c.receipts], ["error", "ok"])
+        failed = self.c.receipts[0]
+        self.assertIn("ERR_FAILED", failed["note"])
+        self.assertFalse(failed.get("operatorIssue"))
+        self.assertFalse({"price","pageMissing","asinRedirect"} & failed.keys())
+
+    async def test_persistent_faults_still_stop(self):
+        pauses = []
+        async def read(*args):
+            raise lab.PageError("net::ERR_FAILED")
+        def emit(k, v):
+            if k == "cooldown":
+                pauses.append(round(v[1]-time.monotonic()))
+            if k == "row":  # Skip the actual wait after all pacing adjustments.
+                self.pace.next = 0
+        j = live.create(self.db, "CD1", dict(cfg, slots=1, rpm=6), 10)
+        with patch.object(runner, "Pace", return_value=self.pace):
+            await asyncio.wait_for(live.pump(self.db, j, self.ctl, emit, Ctx(), self.c, read), 3)
+        self.assertEqual(pauses, [30,60,300,300])
+        self.assertTrue(self.ctl.stop.is_set())
+        self.assertEqual(len(self.c.receipts), 5)
+
     async def test_mismatched_result_never_delists(self):
         async def read(page, a, *args):
             return dict(asin="B000000002", result="empty", pageMissing=True)

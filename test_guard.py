@@ -4,6 +4,31 @@ from unittest.mock import patch
 
 
 class Guard(unittest.IsolatedAsyncioTestCase):
+    async def test_chrome_load_failures_and_next_product(self):
+        os.environ["TEMP"] = os.environ["TMP"] = str(lab.ROOT / "runtime")
+        async with lab.async_playwright() as pw:
+            ctx = await lab.launch(pw)
+            try:
+                await ctx.set_offline(True)
+                p = await ctx.new_page()
+                await p.route("**/*", lambda r: r.abort("failed"))
+                with self.assertRaisesRegex(lab.ItemIssue, "ERR_FAILED") as caught:
+                    await lab.one(p, "B01DEFB65K", 5, True)
+                self.assertNotIn("https:", str(caught.exception))
+                await p.unroute("**/*")
+                for code in (408, 500, 502, 504, 403, 407, 429, 503):
+                    with self.subTest(code=code):
+                        await p.route("**/*", lambda r: r.fulfill(status=code, body="temporary"))
+                        with self.assertRaises(lab.ItemIssue if code in lab.TRANSIENT_HTTP else lab.Halt):
+                            await lab.one(p, "B01DEFB65K", 5, True)
+                        await p.unroute("**/*")
+                await p.route("**/*", lambda r: r.fulfill(
+                    status=502, content_type="text/html", body="<title>Robot Check</title>"))
+                with self.assertRaisesRegex(lab.Halt, "验证页"):
+                    await lab.one(p, "B01DEFB65K", 5, True)
+            finally:
+                await ctx.browser.close()
+
     async def test_change_during_snapshot(self):
         os.environ["TEMP"] = os.environ["TMP"] = str(lab.ROOT / "runtime")
         a, b = "B000000001", "B000000002"

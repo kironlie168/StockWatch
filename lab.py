@@ -54,6 +54,30 @@ class TransportFailure(Halt):
     """Connection failed before the site returned any main-document response."""
 
 
+TRANSIENT_HTTP = {408, 500, 502, 504}
+PROTECTED_HTTP = {401, 403, 407, 429, 503}
+
+
+def classify_page_error(exc):
+    """Only for browser operations, never CD requests, storage or parser failures."""
+    if isinstance(exc, (Halt, ItemIssue)):
+        return exc
+    code = re.search(r"\bnet::(ERR_[A-Z0-9_]+)\b", str(exc))
+    if code:
+        name = code[1]
+        if name.startswith(("ERR_CERT_", "ERR_SSL_", "ERR_PROXY_", "ERR_TUNNEL_",
+                            "ERR_BLOCKED_", "ERR_ACCESS_DENIED", "ERR_NETWORK_ACCESS_DENIED",
+                            "ERR_BAD_SSL_", "ERR_UNSAFE_", "ERR_INVALID_AUTH_")):
+            return Halt(f"证书、代理或访问受限 · {name}")
+        # Unknown network errors are not proof of a missing product.
+        return ItemIssue(f"商品页网络加载失败 · {name}")
+    if isinstance(exc, (PageTimeout, TimeoutError)):
+        return ItemIssue("商品页加载或读取超时")
+    if isinstance(exc, PageError):
+        return ItemIssue("商品页崩溃" if "crash" in str(exc).lower() else "浏览器标签页读取失败")
+    return exc
+
+
 async def guard(page, status, postal=True, *, check_missing=False):
     if status != 200 and not (check_missing and status == 404):
         raise Halt(f"HTTP {status}，已停止访问")
@@ -120,15 +144,6 @@ async def navigate(p, url):
                 if docs and docs[-1] == 200 and all(code == 200 or 300 <= code < 400 for code in docs):
                     await guard(p, 200, False)
                     raise ItemIssue("商品页加载超时") from exc
-            raise
-        except PageError as exc:
-            if responses.empty() and any(code in str(exc) for code in (
-                "net::ERR_INTERNET_DISCONNECTED", "net::ERR_NETWORK_CHANGED",
-                "net::ERR_NAME_NOT_RESOLVED", "net::ERR_CONNECTION_TIMED_OUT",
-                "net::ERR_CONNECTION_RESET", "net::ERR_TIMED_OUT",
-                "net::ERR_HTTP2_PROTOCOL_ERROR", "net::ERR_ABORTED",
-            )):
-                raise TransportFailure("网络连接失败，未收到商品页") from exc
             raise
         if not res or res.status != 202:
             return res
@@ -377,18 +392,23 @@ async def one(p, a, days, detail=False, *, on_ready=None):
     # Monitor later top-level navigations too, including those during a re-read.
     blocked = []
     def response(res):
-        if (res.status in (401, 403, 429, 503) and res.request.is_navigation_request()
+        if (res.status in PROTECTED_HTTP and res.request.is_navigation_request()
                 and res.frame == p.main_frame):
             blocked.append(res.status)
     p.on("response", response)
     try:
         return await read_product(p, a, days, detail, on_ready=on_ready)
-    except PageError as exc:
-        if p.is_closed() or isinstance(exc, PageTimeout) or navigating(exc):
-            if not p.is_closed():
-                await guard(p, 200, False)
-            raise ItemIssue("商品页关闭、加载超时或跳转未稳定") from exc
-        raise
+    except (PageError, ItemIssue) as exc:
+        # A failed navigation may leave a login/challenge document visible.
+        # Keep its protection even if Chromium also reports a load failure.
+        if not blocked and not p.is_closed() and p.url.startswith(("https:", "http:")):
+            try:
+                await asyncio.wait_for(guard(p, 200, False), 2)
+            except (PageError, TimeoutError):
+                pass  # Closed/crashed tabs cannot be inspected.
+        if isinstance(exc, ItemIssue):
+            raise
+        raise classify_page_error(exc) from exc
     finally:
         p.remove_listener("response", response)
         if blocked:
@@ -398,6 +418,8 @@ async def one(p, a, days, detail=False, *, on_ready=None):
 async def read_product(p, a, days, detail=False, *, on_ready=None):
     res = await navigate(p, BASE + "/dp/" + a + "?psc=1")
     status = res.status if res else 0
+    if not status or status in TRANSIENT_HTTP:
+        raise ItemIssue(f"商品页临时加载失败 · HTTP {status}" if status else "商品页无响应")
     title = await guard(p, status, False, check_missing=True)
     task = dict(id=0, lease="offline", asin=a, deliveryDays=days)
     missing = status == 404 or re.fullmatch(
