@@ -11,7 +11,7 @@ if __name__ == "__main__":
     app = QApplication([])
     build = Path("build")
     build.mkdir(exist_ok=True)
-    ico = build / "StockWatch.ico"
+    ico = build / "AtlasRelay.ico"
     if not icon().pixmap(64, 64).save(str(ico), "ICO"):
         raise RuntimeError("Could not create app icon")
     version = build / "version.txt"
@@ -19,11 +19,11 @@ if __name__ == "__main__":
     version.write_text(f"""VSVersionInfo(
         ffi=FixedFileInfo(filevers={v},prodvers={v},mask=63,flags=0,OS=262148,fileType=1,subtype=0,date=(0,0)),
         kids=[StringFileInfo([StringTable('040904B0',[
-        StringStruct('ProductName','StockWatch'), StringStruct('FileDescription','StockWatch'),
+        StringStruct('ProductName','AtlasRelay'), StringStruct('FileDescription','AtlasRelay'),
         StringStruct('FileVersion','{VERSION}'), StringStruct('ProductVersion','{VERSION}'),
-        StringStruct('OriginalFilename','StockWatch.exe')])]),VarFileInfo([VarStruct('Translation',[1033,1200])])])""", encoding="utf8")
+        StringStruct('OriginalFilename','AtlasRelay.exe')])]),VarFileInfo([VarStruct('Translation',[1033,1200])])])""", encoding="utf8")
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile",
-                    "--windowed", "--noupx", "--name", "StockWatch", "--icon", str(ico),
+                    "--windowed", "--noupx", "--name", "AtlasRelay", "--icon", str(ico),
                     "--runtime-tmpdir", r"%LOCALAPPDATA%\StockWatch\unpack",
                     "--version-file", str(version), "--collect-data", "tzdata",
                     "--add-binary", str(Path(playwright.__file__).parent / "driver/node.exe") + ";playwright/driver",

@@ -12,6 +12,23 @@ class Device(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_config(dict(dict(slots=3,rpm=22,shop='CD1',limit=0),**{k:v}))
 
+    def test_attributes(self):
+        app = desk.QApplication.instance() or desk.QApplication([])
+        with tempfile.TemporaryDirectory() as folder, patch.object(desk,"DATA",Path(folder)), patch.object(
+                desk.live,"execute",new=AsyncMock(return_value="已停止 · 0")):
+            w = desk.Window(store.History(":memory:"))
+            c = dict(shop="CD2",slots=1,rpm=10,limit=0,kind="attributes")
+            with self.assertRaises(ValueError):
+                validate_config(dict(c,slots=2))
+            original = w.cfg["channels"],w.cfg["speed"]
+            self.assertEqual(w.agent.apply(dict(action="start",config=c,session=w.agent.session,job=0)), "已执行")
+            w.thread.join()
+            self.assertEqual(w.agent.snapshot()["config"], c)
+            w.tick()
+            w.mode.setCurrentIndex(2)
+            self.assertEqual((w.live_slots.value(),w.live_rpm.value()),original)
+            w.close()
+
     def test_control(self):
         app = desk.QApplication.instance() or desk.QApplication([])
         with tempfile.TemporaryDirectory() as folder, patch.object(desk,'DATA',Path(folder)), patch.object(

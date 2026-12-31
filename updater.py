@@ -30,7 +30,7 @@ def digest(path):
 
 
 def payload(v, size, sha):
-    return f"StockWatch.exe\n{v}\n{size}\n{sha}\n".encode("ascii")
+    return f"AtlasRelay.exe\n{v}\n{size}\n{sha}\n".encode("ascii")
 
 
 def verify(raw):
@@ -51,7 +51,7 @@ def valid(path, m):
 
 
 def prepare(folder, current):
-    with urlopen(BASE + "/latest/download/StockWatch.json", timeout=15) as response:
+    with urlopen(BASE + "/latest/download/AtlasRelay.json", timeout=15) as response:
         raw = response.read(4097)
     m = verify(raw)
     v = m["version"]
@@ -62,7 +62,7 @@ def prepare(folder, current):
     if not valid(exe, m):
         part = folder / "download.part"
         try:
-            with urlopen(f"{BASE}/download/v{v}/StockWatch.exe", timeout=45) as response, part.open("wb") as f:
+            with urlopen(f"{BASE}/download/v{v}/AtlasRelay.exe", timeout=45) as response, part.open("wb") as f:
                 left = m["size"]
                 while chunk := response.read(256 * 1024):
                     left -= len(chunk)

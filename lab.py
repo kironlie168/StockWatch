@@ -434,7 +434,7 @@ async def confirmed_missing(p, task, res, title):
     return dict(row, readPath=f"商品页核验 HTTP {res.status}")
 
 
-async def one(p, a, days, detail=False, *, on_ready=None, on_early=None):
+async def one(p, a, days, detail=False, *, on_ready=None, on_early=None, attributes=False):
     # Monitor later top-level navigations too, including those during a re-read.
     blocked = []
     def response(res):
@@ -446,7 +446,7 @@ async def one(p, a, days, detail=False, *, on_ready=None, on_early=None):
         def early():
             if not blocked:
                 on_early()
-        return await read_product(p, a, days, detail, on_ready=on_ready,
+        return await read_product(p, a, days, detail, **({"attributes": True} if attributes else {}), on_ready=on_ready,
                                   early=early if on_early else None)
     except (PageError, ItemIssue) as exc:
         # A failed navigation may leave a login/challenge document visible.
@@ -465,7 +465,7 @@ async def one(p, a, days, detail=False, *, on_ready=None, on_early=None):
             raise Halt(f"HTTP {blocked[0]}，已停止访问")
 
 
-async def read_product(p, a, days, detail=False, *, on_ready=None, early=None):
+async def read_product(p, a, days, detail=False, *, on_ready=None, early=None, attributes=False):
     url = BASE + "/dp/" + a + "?psc=1"
     res = await navigate(p, url, early=early) if early else await navigate(p, url)
     status = res.status if res else 0
@@ -481,6 +481,27 @@ async def read_product(p, a, days, detail=False, *, on_ready=None, early=None):
         row = await confirmed_missing(p, task, res, title)
     if on_ready is not None:
         on_ready()
+    if attributes:
+        if missing:
+            return dict(row, asin=a, itemError=True, label="商品页不存在", result="empty", note="法国站商品页不存在")
+        import enrichment
+        await p.wait_for_load_state("load", timeout=45000)
+        url = p.url
+        for delay in (1.5, 2, 4):
+            await asyncio.sleep(delay)
+            heading = await guard(p, 200)
+            html = await p.content()
+            row = await asyncio.to_thread(enrichment.parse, a, url, html, heading, days)
+            await guard(p, 200)
+            if p.url != url:
+                raise ItemIssue("补属性读取期间地址变化")
+            if row.get("stop"):
+                raise Halt(row["stop"])
+            if not row.get("retry") and not row.get("itemError"):
+                break
+        if row.get("retry"):
+            raise ItemIssue(row["retry"])
+        return dict(row, readPath="补属性完整读取")
     if not missing:
         row = await stable_read(p, task)
     if row is None:

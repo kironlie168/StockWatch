@@ -162,6 +162,9 @@ def protect(data, decode=False):
         c.windll.kernel32.LocalFree(c.c_void_p(out.data))
 
 
+import enrichment
+
+
 class Client:
     def __init__(self, shop):
         if shop not in ("CD1", "CD2"):
@@ -189,7 +192,7 @@ class Client:
         if op not in ("claim", "report", "heartbeat"):
             raise ValueError("接口错误")
         req = urllib.request.Request(
-            self.server + "/api/robot/" + op + "?shop=" + self.shop,
+            self.server + "/api/robot/" + ("attributes/" if body.get("purpose") == enrichment.PURPOSE else "") + op + "?shop=" + self.shop,
             json.dumps(body).encode(),
             {
                 "Authorization": "Bearer " + self.secret,
@@ -255,7 +258,7 @@ async def report(client, t, r, deadline, on_retry=None):
         "error",
     ):
         raise ValueError("商品或判定无效")
-    if r["result"] == "ok" and (r.get("shipper") != "Amazon" or not r.get("price")):
+    if not isinstance(client, enrichment.Queue) and r["result"] == "ok" and (r.get("shipper") != "Amazon" or not r.get("price")):
         raise ValueError("缺少合格报价依据")
     body = {
         k: r[k]
@@ -280,11 +283,15 @@ async def report(client, t, r, deadline, on_retry=None):
         if k in r
     }
     body.update(id=t["id"], lease=t["lease"])
+    if isinstance(client, enrichment.Queue):
+        body = enrichment.payload(t, r)
     for attempt in range(len(REPORT_RETRIES) + 1):
         if time.monotonic() >= deadline:
             raise Conflict("已超过回传安全时间")
         try:
             reply = await asyncio.to_thread(client.call, "report", body)
+            if isinstance(client, enrichment.Queue):
+                return enrichment.receipt(reply, r)
             if reply.get("duplicate") is True:
                 return "重复回执已确认"
             if reply.get("state") == "done":
@@ -308,16 +315,21 @@ async def report(client, t, r, deadline, on_retry=None):
 def create(db, shop, cfg, limit=0):
     if shop not in ("CD1", "CD2") or not 0 <= limit <= 10000:
         raise ValueError("参数错误")
+    if cfg.get("attributes"):
+        cfg = dict(cfg, slots=1)
     cfg = dict(cfg, light=False, live=True, shop=shop, limit=limit)
     with db.conn as c:
         return c.execute(
             "INSERT INTO job(created,name,cfg) VALUES(?,?,?)",
-            (store.now(), shop + " 正式盘点", store.dump(cfg)),
+            (store.now(), shop + (" 补亚马逊属性" if cfg.get("attributes") else " 正式盘点"), store.dump(cfg)),
         ).lastrowid
 
 
 async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     cfg = db.config(j)
+    attributes = bool(cfg.get("attributes"))
+    if attributes != isinstance(client, enrichment.Queue) or (attributes and cfg["slots"] != 1):
+        raise ValueError("任务类型与队列不匹配")
     gate = asyncio.Lock()
     # None means the new tab has not yet passed the first page guard.
     readers = {}
@@ -374,6 +386,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             readers[i] = opened
             pace.notify()
         try:
+            if attributes and read is lab.one:
+                return await read(page, asin, days, True, on_ready=ready, attributes=True)
             if read is lab.one:
                 if speed.rate >= 20 and cfg["slots"] >= 3 and not speed.recovering:
                     return await read(page, asin, days, True, on_ready=ready, on_early=early)
@@ -505,7 +519,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         ans = await asyncio.to_thread(
                             client.call,
                             "claim",
-                            dict(
+                            dict(worker=NAME, checksShipper="amazon-exact") if attributes else dict(
                                 worker=NAME,
                                 checksShipper="amazon-exact",
                                 watchMode="持续盘点" if not cfg["limit"] else "跑完退出",
@@ -552,7 +566,11 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         pace.next = max(pace.next, time.monotonic() + delay)
                         emit("standby", (reason, pace.next))
                         continue
-                    validate(t)
+                    if attributes:
+                        enrichment.validate(t, client.shop)
+                        t = dict(t, seconds=300)
+                    else:
+                        validate(t)
                     if waiting:
                         waiting = False
                         empty_polls = 0
@@ -562,7 +580,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     claimed += 1
                     readers[i] = None
                 a = t["asin"]
-                emit("slot", (i, a, "盘点中"))
+                emit("slot", (i, a, "补属性中" if attributes else "盘点中"))
                 emit(
                     "status", f"{client.shop} · 已领取 {claimed} 件 · 动态目标 {speed.rate} 件/分"
                 )
@@ -770,6 +788,8 @@ async def execute(j, ctl, emit, path=None):
         ):
             raise ValueError(f"正式盘点上限 6 路、{MAX_RPM} 件/分")
         client = Client(cfg["shop"])
+        if cfg.get("attributes"):
+            client = enrichment.Queue(client)
         for attempt in range(4):
             if ctl.stop.is_set():
                 return "已停止"

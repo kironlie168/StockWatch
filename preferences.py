@@ -1,4 +1,4 @@
-"""StockWatch desktop preferences. Credentials stay in Windows DPAPI."""
+"""AtlasRelay desktop preferences. Credentials stay in Windows DPAPI."""
 import json
 import queue
 import threading
@@ -18,6 +18,7 @@ import live
 import store
 
 RANGES = {
+    "attr_speed": (1, live.MAX_RPM, 10), "attr_limit": (0, 10000, 0),
     "channels": (1, 6, 1), "limit": (0, 10000, 0), "speed": (1, live.MAX_RPM, 10),
     "slots": (1, 8, 4), "rpm": (1, 60, 12), "days": (1, 60, 5),
     "recycle": (5, 250, 40), "sample": (1, 10000, 50),
@@ -44,7 +45,7 @@ def read_settings(path):
     for k, (lo, hi, _) in RANGES.items():
         if type(raw.get(k)) is int and lo <= raw[k] <= hi:
             cfg[k] = raw[k]
-    if raw.get("mode") in ("手动测试", "运营池对照", "正式盘点"):
+    if raw.get("mode") in ("手动测试", "运营池对照", "正式盘点", "补亚马逊属性"):
         cfg["mode"] = raw["mode"]
     elif connected():
         cfg["mode"] = "正式盘点"
@@ -152,7 +153,7 @@ class Preferences(QDialog):
     def __init__(self, parent, cfg, autostart, page=0):
         super().__init__(parent)
         self.autostart = autostart
-        self.setWindowTitle("StockWatch · 设置")
+        self.setWindowTitle("AtlasRelay · 设置")
         self.setMinimumWidth(580)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 18)
@@ -280,7 +281,9 @@ class Preferences(QDialog):
         form.addRow(QLabel("手动测试可以跳过此项。更换服务器后须重新检查配对。"))
 
         form = section("通用", "启动工作台不会自动领取任务。历史批次续盘沿用原来的运行参数。")
-        field("mode", "启动模式", ["手动测试", "运营池对照", "正式盘点"])
+        field("attr_speed", "补属性每分钟上限", unit=" 件")
+        field("attr_limit", "补属性件数", unit=" 件").setSpecialValueText("持续领取")
+        field("mode", "启动模式", ["手动测试", "运营池对照", "正式盘点", "补亚马逊属性"])
         self.tray = QCheckBox("最小化时收进系统托盘")
         self.tray.setChecked(cfg["tray"])
         form.addRow(self.tray)

@@ -7,7 +7,7 @@ uv pip install --offline --python ".venv\Scripts\python.exe" -r requirements.txt
 :online
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt || goto failed
 :ready
-echo StockWatch is ready. Open start.cmd.
+echo AtlasRelay is ready. Open start.cmd.
 exit /b 0
 :failed
 echo Setup failed. Check Python 3.14, the Python launcher and network access.

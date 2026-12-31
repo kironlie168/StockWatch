@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.0.1"
+VERSION = "4.1.0"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -197,6 +197,9 @@ def autostart(on=None):
         winreg.KEY_READ | (winreg.KEY_SET_VALUE if on is not None else 0),
     ) as k:
         key = "AmazonCheckDesk"
+        if getattr(sys, "frozen", False):
+            import guardian
+            return guardian.startup(on)
         if on:
             exe = Path(sys.executable).with_name("pythonw.exe")
             command = (f'"{sys.executable}" --tray' if getattr(sys, "frozen", False)
@@ -229,8 +232,8 @@ async def offline_chrome(pw):
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await ctx.set_offline(True)
-            await page.set_content("<title>StockWatch</title><p>Chrome OK</p>")
-            if await page.title() != "StockWatch":
+            await page.set_content("<title>AtlasRelay</title><p>Chrome OK</p>")
+            if await page.title() != "AtlasRelay":
                 raise RuntimeError("Chrome 本地测试页未完成加载")
         finally:
             await ctx.close()
@@ -256,7 +259,7 @@ class Window(QMainWindow):
         self.j = None
         self.rows = {}
         self.stream = queue.Queue()
-        self.setWindowTitle("StockWatch  ·  亚马逊盘点")
+        self.setWindowTitle("星桥 AtlasRelay · 亚马逊作业台")
         self.resize(min(1240, self.screen().availableGeometry().width()), min(820, self.screen().availableGeometry().height()-44))
         self.setMinimumSize(990, 630)
         self.settings = DATA / "settings.json"
@@ -274,7 +277,7 @@ class Window(QMainWindow):
         l.setSpacing(12)
         mark = label(l, "")
         mark.setPixmap(icon().pixmap(30, 30))
-        label(l, "StockWatch", "brand")
+        label(l, "星桥 AtlasRelay", "brand")
         label(l, "Amazon.fr   /   93120", "muted").setToolTip("亚马逊盘点  v" + VERSION)
         self.badge = label(l, "本地测试 · 不回传", "badge")
         l.addStretch()
@@ -322,7 +325,7 @@ class Window(QMainWindow):
         s = QVBoxLayout(w)
         s.setContentsMargins(15, 11, 15, 12)
         l = line(s)
-        self.mode = combo(["手动测试", "运营池对照", "正式盘点"])
+        self.mode = combo(["手动测试", "运营池对照", "正式盘点", "补亚马逊属性"])
         self.mode.setCurrentText(self.cfg["mode"])
         l.addWidget(self.mode)
         self.conf = label(l, "", "muted")
@@ -451,7 +454,7 @@ class Window(QMainWindow):
         )
         self.status.setWordWrap(True)
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
-        self.tray.setToolTip("亚马逊盘点")
+        self.tray.setToolTip("星桥 AtlasRelay")
         menu = QMenu(self)
         menu.addAction("显示工作台", self.restore)
         menu.addAction("退出工作台与守护", self.exit_all)
@@ -636,6 +639,9 @@ class Window(QMainWindow):
             self.live_rpm.selectAll()
 
     def sync_rate(self):
+        if self.mode.currentIndex() == 3:
+            self.conf.setText("独立队列 · 每店单路 · 先在 CD 安排补属性任务")
+            return
         rpm = self.live_rpm.value()
         self.gear.blockSignals(True)
         self.gear.setCurrentIndex(live.gear_index(rpm, self.live_slots.value()))
@@ -647,22 +653,34 @@ class Window(QMainWindow):
 
     def idle_channels(self):
         if not self.active and hasattr(self, "slotsview"):
-            self.slotsview.setRowCount(self.live_slots.value() if self.mode.currentIndex() == 2 else self.cfg["slots"])
+            self.slotsview.setRowCount(1 if self.mode.currentIndex() == 3 else self.live_slots.value() if self.mode.currentIndex() == 2 else self.cfg["slots"])
 
     def mode_changed(self):
         i = self.mode.currentIndex()
-        self.stack.setCurrentIndex(i)
+        self.stack.setCurrentIndex(min(i, 2))
+        if i == 3:
+            self.live_slots.setValue(1)
+            self.live_rpm.setValue(self.cfg.get("attr_speed", 10))
+            self.live_limit.setValue(self.cfg.get("attr_limit", 0))
+        elif getattr(self, "_last_mode", None) == 3:
+            self.live_slots.setValue(self.cfg["channels"])
+            self.live_rpm.setValue(self.cfg["speed"])
+            self.live_limit.setValue(self.cfg["limit"])
+        self._last_mode = i
+        self.live_slots.setEnabled(i != 3)
+        self.gear.setEnabled(i != 3)
         self.idle_channels()
         if not self.busy:
             self.status.setText([
                 "粘贴 ASIN 或导入 TXT、CSV、XLSX，重复商品会自动合并。测试结果只保存在本机。",
                 "先读取运营池快照，确认样本后再访问商品页。不会领取正式任务。",
                 "先检查配对。正式盘点与影刀共用队列，回传可能触发调价、补货、清零或下架。",
+                "只领取本店补属性任务。回传会更新图文和供货信息，CD 可能淘汰新品、清零或下架。",
             ][i])
-        self.badge.setText("正式队列 · 回传 CD" if i == 2 else "本地测试 · 不回传")
-        self.startbtn.setToolTip("Chrome 断开后最多自动恢复 3 次。如需结束盘点，请点「停止」。" if i == 2 else "")
-        if i == 2:
-            self.startbtn.setText("启动正式盘点")
+        self.badge.setText("正式队列 · 回传 CD" if i >= 2 else "本地测试 · 不回传")
+        self.startbtn.setToolTip("Chrome 断开后最多自动恢复 3 次。如需结束盘点，请点「停止」。" if i >= 2 else "")
+        if i >= 2:
+            self.startbtn.setText("启动补属性" if i == 3 else "启动正式盘点")
             self.sync_rate()
             return
         self.startbtn.setText("读取样本" if i else "开始盘点")
@@ -674,6 +692,9 @@ class Window(QMainWindow):
     def options(self, page=0):
         current = dict(self.cfg, shop=self.live_shop.currentText(), channels=self.live_slots.value(),
                        limit=self.live_limit.value(), speed=self.live_rpm.value(), sample=self.count.value())
+        if self.mode.currentIndex() == 3:
+            current.update(channels=self.cfg["channels"], limit=self.cfg["limit"], speed=self.cfg["speed"],
+                           attr_limit=self.live_limit.value(), attr_speed=self.live_rpm.value())
         dlg = preferences.Preferences(self, current, autostart, page)
         if dlg.exec():
             enabled = not self.cfg["auto_update"] and dlg.result_cfg["auto_update"]
@@ -902,11 +923,14 @@ class Window(QMainWindow):
         self.buttons()
         self.status.setText("验证设备 · 不领取任务")
 
+        attributes = self.mode.currentIndex() == 3
         def verify():
             try:
                 c = live.Client(shop)
+                if attributes:
+                    c = live.enrichment.Queue(c)
                 m = c.probe()
-                msg = f"{shop} 已配对 · {live.NAME} · {c.device[:8].upper()} · 配送 {m['deliveryDays']} 天"
+                msg = f"{shop} 补属性接口已配对" if attributes else f"{shop} 已配对 · {live.NAME} · {c.device[:8].upper()} · 配送 {m['deliveryDays']} 天"
             except Exception as exc:
                 msg = runner.short(exc)
             self.stream.put(("end", msg))
@@ -917,17 +941,19 @@ class Window(QMainWindow):
         if self.mode.currentIndex() and not preferences.connected():
             self.options(2)
             return
-        if self.mode.currentIndex() == 2:
+        if self.mode.currentIndex() >= 2:
+            attributes = self.mode.currentIndex() == 3
             shop = self.live_shop.currentText()
             cfg = dict(
-                self.cfg, slots=self.live_slots.value(), rpm=self.live_rpm.value()
+                self.cfg, attributes=attributes, slots=self.live_slots.value(), rpm=self.live_rpm.value()
             )
             limit = self.live_limit.value()
             qty = f"最多 {limit} 件" if limit else "持续领取"
             if (
                 QMessageBox.question(
                     self,
-                    "确认正式盘点",
+                    "确认补亚马逊属性" if attributes else "确认正式盘点",
+                    f"{shop} · 单路 · 上限 {cfg['rpm']} 件/分 · {qty}\n只领取补属性任务。CD 可能淘汰新品、清零或下架。" if attributes else
                     f"{shop} · {cfg['slots']} 路 · {live.start_rate(cfg['rpm'])} 起步，上限 {cfg['rpm']} 件/分 · {qty}\n将领取真实任务并回传 CD，可能触发改价、补货、清零或下架。",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
@@ -936,7 +962,10 @@ class Window(QMainWindow):
             ):
                 job_id = live.create(self.db, shop, cfg, limit)
                 try:
-                    self.cfg.update(channels=cfg["slots"], speed=cfg["rpm"], limit=limit, shop=shop)
+                    if attributes:
+                        self.cfg.update(attr_speed=cfg["rpm"], attr_limit=limit, shop=shop)
+                    else:
+                        self.cfg.update(channels=cfg["slots"], speed=cfg["rpm"], limit=limit, shop=shop)
                     preferences.save_settings(self.settings, self.cfg)
                 except OSError:
                     self.logbox.appendPlainText("本次档位生效，但未能保存到下次启动")
@@ -1083,7 +1112,7 @@ class Window(QMainWindow):
         if self.agent.buf is not None and self.tray.isVisible() and not self.quit_all and not self.closing:
             e.ignore()
             self.hide()
-            self.tray.showMessage("StockWatch", "已留在托盘运行。要完全关闭，请右键选择退出工作台与守护。")
+            self.tray.showMessage("AtlasRelay", "已留在托盘运行。要完全关闭，请右键选择退出工作台与守护。")
             return
         if getattr(self, "discovery", None) is not None:
             self.discovery.stop()
@@ -1245,7 +1274,7 @@ class Window(QMainWindow):
                 self.pausebtn.setText("暂停")
                 self.status.setText(v)
                 if not self.isVisible() and self.tray.isVisible():
-                    self.tray.showMessage("亚马逊盘点", v)
+                    self.tray.showMessage("星桥 AtlasRelay", v)
                 if self.closing:
                     QTimer.singleShot(0, self.close)
         if self.active and self.cooldown and not self.ctl.pause.is_set() and not self.ctl.stop.is_set():
@@ -1280,6 +1309,10 @@ def main():
     if getattr(sys, "frozen", False) and sys.argv[1:2] == ["--install-update"]:
         return updater.installer(UPDATES, VERSION, sys.argv[2:])
     import guardian
+    if sys.argv[1:] == ["--check-attributes"]:
+        for shop in ("CD1", "CD2"):
+            live.enrichment.Queue(live.Client(shop)).probe()
+        return 0
     child = sys.argv[1:2] == ["--workbench"]
     if child:
         if not os.environ.get(guardian.CHANNEL):
@@ -1310,7 +1343,7 @@ def main():
             win.reload(test_id)
             if win.j != test_id or not win.parameters.get("live"):
                 raise RuntimeError("正式批次加载失败")
-            for index in (0, 1, 2):
+            for index in (0, 1, 2, 3):
                 win.mode.setCurrentIndex(index)
                 win.tick()
             dialog = preferences.Preferences(win, win.cfg, lambda: False)

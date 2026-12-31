@@ -22,6 +22,8 @@ def validate_config(c):
     for k, low, high in (("slots", 1, 6), ("rpm", 1, 22), ("limit", 0, 10000)):
         if type(c.get(k)) is not int or not low <= c[k] <= high:
             raise ValueError("盘点参数无效")
+    if c.get("kind", "inventory") not in ("inventory","attributes") or (c.get("kind") == "attributes" and c["slots"] != 1):
+        raise ValueError("任务类型或通道无效")
     return c["shop"], c["slots"], c["rpm"], c["limit"]
 
 
@@ -54,7 +56,7 @@ class Agent:
             w.remote.setChecked(bool(self.host) and self.host == store.server_host())
         except (ValueError, OSError):
             pass
-        w.remote.setToolTip("允许已配对的 CD 服务器查看本机状态、配置和启停正式盘点")
+        w.remote.setToolTip("允许已配对的 CD 服务器查看本机状态、配置和启停正式盘点及补属性")
         w.remote.clicked.connect(self.toggle)
         self.timer = QTimer(w)
         self.timer.timeout.connect(self.exchange if name else self.poll)
@@ -117,7 +119,7 @@ class Agent:
             if enabled:
                 host = store.server_host()
                 if QMessageBox.question(self.w, "设备中心",
-                        f"允许 {host} 的设备中心查看本机状态、配置和远程启停正式盘点？正式盘点会回传 CD 并可能触发库存和价格变化。",
+                        f"允许 {host} 的设备中心查看本机状态、配置和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传 CD 并可能触发库存和价格变化。",
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     self.w.remote.setChecked(False)
                     return
@@ -153,9 +155,12 @@ class Agent:
         active = w.active and w.parameters.get("live")
         c = w.parameters if active else dict(shop=w.live_shop.currentText(), slots=w.live_slots.value(),
                                           rpm=w.live_rpm.value(), limit=w.live_limit.value())
-        return dict(session=self.session, name=socket.gethostname(), version=self.version,
+        config = {k:c[k] for k in ("shop","slots","rpm","limit")}
+        if c.get("attributes") if active else w.mode.currentIndex() == 3:
+            config["kind"] = "attributes"
+        return dict(attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
                     state=self.state(), job=w.j if active else 0, ack=self.ack,
-                    config={k: c[k] for k in ("shop","slots","rpm","limit")},
+                    config=config,
                     cpu=round(psutil.cpu_percent()), memory=round(psutil.virtual_memory().percent),
                     done=w.session if active else 0, errors=w.errors if active else 0,
                     rate=round(len(w.recent_valid)*60/max(15,min(300,time.monotonic()-w.started)),1) if active else 0,
@@ -170,16 +175,21 @@ class Agent:
             return "状态已变化或存在弹窗"
         if op in ("start","configure") and state == "idle":
             shop, slots, rpm, limit = validate_config(cmd["config"])
-            w.mode.setCurrentIndex(2)
+            attributes = cmd["config"].get("kind") == "attributes"
+            w.mode.setCurrentIndex(3 if attributes else 2)
             w.live_shop.setCurrentText(shop)
             w.live_slots.setValue(slots)
             w.live_rpm.setValue(rpm)
             w.live_limit.setValue(limit)
-            cfg = dict(w.cfg, channels=slots, speed=rpm, limit=limit, shop=shop)
+            cfg = dict(w.cfg, shop=shop, mode=w.mode.currentText())
+            if attributes:
+                cfg.update(attr_speed=rpm, attr_limit=limit)
+            else:
+                cfg.update(channels=slots, speed=rpm, limit=limit)
             preferences.save_settings(w.settings, cfg)
             w.cfg.update(cfg)
             if op == "start":
-                w.reload(live.create(w.db, shop, dict(cfg, slots=slots, rpm=rpm), limit))
+                w.reload(live.create(w.db, shop, dict(cfg, attributes=attributes, slots=slots, rpm=rpm), limit))
                 w.start()
         elif op == "pause" and state in ("running","standby","cooldown"):
             w.pause()

@@ -28,19 +28,19 @@ def startup(enabled=None):
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN, 0,
                             winreg.KEY_QUERY_VALUE | (winreg.KEY_SET_VALUE if enabled is not None else 0)) as key:
         try:
-            existing = winreg.QueryValueEx(key, "StockWatch")[0]
+            existing = winreg.QueryValueEx(key, "AtlasRelay")[0]
         except FileNotFoundError:
             existing = ""
         if enabled is None:
             return existing == value
         if existing and existing != value:
-            raise ValueError("已有其他路径的 StockWatch 自启项，请先检查")
+            raise ValueError("已有其他路径的 AtlasRelay 自启项，请先检查")
         if enabled:
             if len(value) > 255:
                 raise ValueError("程序路径过长")
-            winreg.SetValueEx(key, "StockWatch", 0, winreg.REG_SZ, value)
+            winreg.SetValueEx(key, "AtlasRelay", 0, winreg.REG_SZ, value)
         elif existing:
-            winreg.DeleteValue(key, "StockWatch")
+            winreg.DeleteValue(key, "AtlasRelay")
         return enabled
 
 
@@ -137,7 +137,7 @@ def run(args):
             start_at = now
             resume = {"protected": True}
         if child is None and now >= start_at:
-            name = "StockWatch-" + secrets.token_hex(24)
+            name = "AtlasRelay-" + secrets.token_hex(24)
             buf = memory(name)
             generation += 1
             next_send = 0
