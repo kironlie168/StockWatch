@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.1.4"
+VERSION = "4.2.0"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -489,6 +489,7 @@ class Window(QMainWindow):
         self.install_timer.timeout.connect(self.update_tick)
         self.install_timer.start(1000)
         if (UPDATES / "failed").exists():
+            self.agent.notice = "更新失败，已保留旧版"
             self.update_btn.setText("更新失败 · 手动重试")
             self.update_btn.setToolTip("已保留旧版，请检查安装目录写入权限和 updates/error.log")
         else:
@@ -512,6 +513,7 @@ class Window(QMainWindow):
 
     def update_result(self, result):
         self.checking_update = False
+        self.agent.checked(result)
         self.update_btn.setEnabled(True)
         if isinstance(result, Exception):
             self.update_btn.setText("更新检查失败 · 重试")
@@ -530,6 +532,8 @@ class Window(QMainWindow):
                 or bool(self.text.toPlainText().strip()))
 
     def manual_update(self):
+        if self.agent.phase:
+            return
         if not self.pending_version:
             self.check_update(True)
         elif self.update_blocked():
@@ -538,6 +542,9 @@ class Window(QMainWindow):
             self.apply_update()
 
     def update_tick(self):
+        if self.agent.maintenance() or self.agent.locked or self.agent.retry_after > time.monotonic():
+            self.update_after = None
+            return
         if not self.pending_version:
             return
         if self.update_blocked() or not self.cfg["auto_update"] or (UPDATES / "failed").exists():
@@ -552,12 +559,12 @@ class Window(QMainWindow):
         else:
             self.apply_update()
 
-    def apply_update(self):
+    def apply_update(self, resume=None):
         if self.update_blocked():
             return
         try:
             (UPDATES / "failed").unlink(missing_ok=True)
-            updater.handoff(UPDATES, not self.isVisible())
+            updater.handoff(UPDATES, not self.isVisible(), resume)
         except OSError as exc:
             self.pending_version = self.update_after = None
             self.update_result(exc)
@@ -1057,6 +1064,7 @@ class Window(QMainWindow):
             self.status.setText("未选中有效批次，未启动盘点。请重新选择批次。")
             return
         self.cooldown = None
+        self.agent.restart_config = None
         self.agent.locked = False
         self.agent.attention = False
         self.standby = None
@@ -1066,6 +1074,10 @@ class Window(QMainWindow):
             self.agent.buf[0:2] = bytes(2)
         self.ctl.interactive = True
         self.busy = self.active = True
+        if self.parameters.get("live"):
+            self.agent.task_config = {k:self.parameters[k] for k in ("shop","slots","rpm","limit")}
+            if self.parameters.get("attributes"):
+                self.agent.task_config["kind"] = "attributes"
         self.slotsview.setRowCount(self.parameters["slots"])
         self.started = time.monotonic()
         self.session = 0
@@ -1276,6 +1288,7 @@ class Window(QMainWindow):
                     self.agent.locked = True
                 self.managing = False
                 self.active = self.busy = False
+                self.agent.ended(v)
                 self.idle_channels()
                 self.slots.clear()
                 self.buttons()

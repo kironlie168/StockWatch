@@ -1,5 +1,7 @@
 """Opt-in, outbound-only CD device control. All actions run on the Qt thread."""
 import queue
+import json
+import sys
 import os
 import secrets
 import socket
@@ -29,6 +31,91 @@ def validate_config(c):
 
 class Agent:
     locked = attention = False
+    phase = notice = latest = ""
+    restart_config = resume_config = None
+    update_job = 0
+
+    def remaining(self):
+        c = dict(self.task_config)
+        if c["limit"]:
+            c["limit"] -= getattr(self.w.ctl, "claimed", 0)
+            if c["limit"] <= 0:
+                return None
+        return c
+
+    def ended(self, message):
+        w = self.w
+        until = getattr(w.ctl, "service_until", 0)
+        if (w.parameters.get("live") and until and not self.attention
+                and message.startswith("保护暂停 · ") and "连续两次 HTTP 503" in message
+                and not getattr(w.ctl, "unsafe_restart", False)):
+            self.restart_config = self.remaining()
+            self.retry_after = max(self.retry_after, until)
+        if self.phase:
+            if (self.phase == "drain" and message.startswith("已停止 · ")
+                    and not self.attention and not self.locked and not w.cooldown
+                    and not getattr(w.ctl, "unsafe_restart", False)):
+                self.resume_config = self.remaining()
+                self.phase = "install"
+                self.notice = "回传结束，准备安装"
+            else:
+                self.cancel_update("任务状态变化，取消远程更新")
+
+    def cancel_update(self, message):
+        self.phase = ""
+        self.resume_config = None
+        self.notice = message
+
+    def eligible(self):
+        w = self.w
+        return (bool(getattr(sys, "frozen", False)) and not self.phase
+                and self.state() in ("idle", "running", "standby")
+                and not w.text.toPlainText().strip())
+
+    def can_restart(self):
+        return bool(self.locked and not self.w.active and self.restart_config
+                    and time.monotonic() >= self.retry_after and not self.w.update_blocked())
+
+    def checked(self, result):
+        if isinstance(result, Exception):
+            self.cancel_update("更新检查失败，请重试")
+            return
+        self.latest = result or self.version
+        if self.phase == "check":
+            if not result:
+                self.cancel_update("已是最新版本")
+                return
+            self.phase = "ready"
+            self.notice = "新版已验签，等待安装"
+
+    def maintenance(self):
+        w = self.w
+        if not self.phase:
+            return False
+        if not w.remote.isChecked() or w.closing or self.locked or self.attention or w.cooldown:
+            self.cancel_update("设备状态变化，取消远程更新")
+        elif self.phase == "ready":
+            if self.update_job != (w.j if w.active else 0) or self.state() not in ("idle","running","standby"):
+                self.cancel_update("任务变化，取消远程更新")
+            elif w.active:
+                self.phase = "drain"
+                self.notice = "等待在途商品回传"
+                w.stop()
+            else:
+                self.phase = "install"
+        elif self.phase == "install":
+            try:
+                trusted = store.server_host() == self.host
+            except (ValueError, OSError):
+                trusted = False
+            if w.update_blocked() or not trusted:
+                self.cancel_update("本机状态变化，取消安装")
+            else:
+                resume = dict(version=w.pending_version, host=self.host, config=self.resume_config) if self.resume_config else None
+                self.cancel_update("正在安装")
+                w.apply_update(resume)
+        return True
+
 
     def __init__(self, w, version):
         self.w, self.version = w, version
@@ -65,6 +152,13 @@ class Agent:
             initial = guardian.read(self.buf, guardian.DOWN) or {}
             resume = initial.get("resume")
             if resume:
+                self.locked = True
+                QTimer.singleShot(0, lambda: self.recover(resume))
+
+        handoff = os.environ.pop("ATLAS_RESUME", "")
+        if handoff and name and not initial.get("resume"):
+            resume = json.loads(handoff)
+            if resume.get("version") == version:
                 self.locked = True
                 QTimer.singleShot(0, lambda: self.recover(resume))
 
@@ -119,7 +213,7 @@ class Agent:
             if enabled:
                 host = store.server_host()
                 if QMessageBox.question(self.w, "设备中心",
-                        f"允许 {host} 的设备中心查看本机状态、配置和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传 CD 并可能触发库存和价格变化。",
+                        f"允许 {host} 的设备中心查看本机状态、配置、安装已签名的正式更新和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传 CD 并可能触发库存和价格变化。",
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     self.w.remote.setChecked(False)
                     return
@@ -163,13 +257,19 @@ class Agent:
             attributes=dict(slots=w.cfg["attr_slots"], rpm=w.cfg["attr_speed"], limit=w.cfg["attr_limit"]))
         presets = [dict(name=name, rpm=rpm, slots=live.preset_slots(i))
                    for i, (name, rpm) in enumerate(live.PRESETS.items())]
-        return dict(profiles=profiles, presets=presets, parallelAttributes=True, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
+        detail = w.status.text()[:120] if active or self.locked else ""
+        if self.restart_config and self.locked:
+            left = int(max(0,self.retry_after-time.monotonic())+0.99)
+            detail += f" · 冷却 {left} 秒" if left else " · 可重新检查"
+        return dict(updateCapable=bool(getattr(sys,"frozen",False)), canUpdate=self.eligible(),
+                    canRestart=self.can_restart(), updating=bool(self.phase), latest=self.latest,
+                    updateNote=self.notice, profiles=profiles, presets=presets, parallelAttributes=True, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
                     state=self.state(), job=w.j if active else 0, ack=self.ack,
                     config=config,
                     cpu=round(psutil.cpu_percent()), memory=round(psutil.virtual_memory().percent),
                     done=w.session if active else 0, errors=w.errors if active else 0,
                     rate=round(len(w.recent_valid)*60/max(15,min(300,time.monotonic()-w.started)),1) if active else 0,
-                    inflight=len(w.slots) if active else 0, detail=w.status.text()[:150] if active or self.locked else "")
+                    inflight=len(w.slots) if active else 0, detail=detail)
 
     def apply(self, cmd):
         w = self.w
@@ -178,6 +278,18 @@ class Agent:
         if (cmd.get("session") != self.session or cmd.get("job") != (w.j if w.active else 0)
                 or w.closing or w.managing or QApplication.activeModalWidget()):
             return "状态已变化或存在弹窗"
+        if self.phase:
+            return "更新中"
+        if op == "update" and self.eligible():
+            self.update_job = cmd["job"]
+            self.phase = "check"
+            self.notice = "检查并下载签名更新"
+            w.pending_version = None
+            w.check_update(True)
+            return "已接收更新请求"
+        if op == "restart" and self.can_restart():
+            op, state = "start", "idle"
+            cmd = dict(cmd, config=self.restart_config)
         if op in ("start","configure") and state == "idle":
             shop, slots, rpm, limit = validate_config(cmd["config"])
             attributes = cmd["config"].get("kind") == "attributes"

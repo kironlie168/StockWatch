@@ -420,6 +420,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
 
     def stop(s):
         nonlocal halt
+        if '连续两次 HTTP 503' not in s:
+            ctl.unsafe_restart = True
         if guard_memory is not None:
             guard_memory[0] = 0
         ctl.stop.set()
@@ -580,6 +582,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         emit("status", "已领取新任务 · 继续盘点")
                         log("已结束待机 · 继续盘点")
                     claimed += 1
+                    ctl.claimed = claimed
                     readers[i] = None
                 a = t["asin"]
                 emit("slot", (i, a, "补属性中" if attributes else "盘点中"))
@@ -610,6 +613,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             consecutive_503 += 1
                             if consecutive_503 >= 2 or retried_503:
                                 handled_503 = True
+                                ctl.service_until = max(pace.next, time.monotonic() + max(300, exc.delay))
                                 raise lab.Halt("连续两次 HTTP 503，已停止访问") from exc
                             retried_503 = True
                             speed.interrupt()
@@ -683,6 +687,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         and page
                         and not page.is_closed()
                     ):
+                        ctl.unsafe_restart = True
                         attention = True
                         ctl.pause.set()
                         emit(

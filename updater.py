@@ -78,8 +78,11 @@ def prepare(folder, current):
     return v
 
 
-def child(args, wait=False):
+def child(args, wait=False, resume=None):
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    env.pop("ATLAS_RESUME", None)
+    if resume:
+        env["ATLAS_RESUME"] = json.dumps(resume)
     options = dict(env=env, close_fds=True)
     if wait:
         subprocess.run(args, check=True, timeout=90, **options)
@@ -87,11 +90,11 @@ def child(args, wait=False):
         subprocess.Popen(args, **options)
 
 
-def handoff(folder, tray):
+def handoff(folder, tray, resume=None):
     # A separate bootloader is needed because Windows locks a running EXE.
     helper = folder / "install.exe"
     shutil.copyfile(sys.executable, helper)
-    child([str(helper), "--install-update", sys.executable, str(os.getpid()), "tray" if tray else "show"])
+    child([str(helper), "--install-update", sys.executable, str(os.getpid()), "tray" if tray else "show"], resume=resume)
 
 
 def replace(source, target, expected):
@@ -132,7 +135,11 @@ def install(folder, target, current, tray):
         replace(folder / "pending.exe", target, m["sha256"])
         swapped = True
         child([str(target), "--self-check"], wait=True)
-        child(args)
+        resume = json.loads(os.environ.get("ATLAS_RESUME", "null"))
+        if resume and resume.get("version") == m["version"]:
+            child(args, resume=resume)
+        else:
+            child(args)
     except Exception:
         if swapped:
             replace(previous, target, old)

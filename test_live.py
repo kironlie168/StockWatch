@@ -633,6 +633,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             msg = await asyncio.wait_for(live.pump(self.db,j,self.ctl,emit,Ctx(),self.c,read), 5)
         self.assertEqual(delays,[30,60])
         self.assertIn("连续两次 HTTP 503", msg)
+        self.assertGreater(self.ctl.service_until, time.monotonic()+295)
         self.assertEqual(len(calls), 4)
         self.assertEqual(self.c.claimed, 2)
         self.assertEqual([r["result"] for r in self.c.receipts], ["ok","error"])

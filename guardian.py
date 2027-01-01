@@ -145,6 +145,7 @@ def run(args):
             sent_ack = None
             write(buf,DOWN,dict(at=now,network=network,resume=resume))
             env = dict(os.environ, **{CHANNEL:name})
+            os.environ.pop("ATLAS_RESUME", None)
             child = subprocess.Popen([sys.executable,"--workbench",*args],env=env,close_fds=True)
             log(f"工作台启动 PID={child.pid}")
             args = ["--tray"]

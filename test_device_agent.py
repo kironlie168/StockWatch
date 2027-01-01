@@ -81,3 +81,49 @@ class Device(unittest.TestCase):
             w.tick()
             self.assertEqual(agent.state(),"idle")
             w.close()
+
+    def test_update_and_restart(self):
+        import sys, time
+        app = desk.QApplication.instance() or desk.QApplication([])
+        with tempfile.TemporaryDirectory() as folder, patch.object(desk,"DATA",Path(folder)), patch.object(
+                desk.live,"execute",new=AsyncMock(return_value="已停止 · 0")):
+            w = desk.Window(store.History(":memory:"))
+            a = w.agent
+            a.host = "example"
+            w.remote.setChecked(True)
+            cfg = dict(shop="CD2",slots=2,rpm=15,limit=7,kind="attributes")
+            def send(op):
+                return a.apply(dict(session=a.session,job=w.j if w.active else 0,action=op,config=cfg))
+            self.assertEqual(send("start"), "已执行")
+            w.thread.join()
+            with patch.object(sys,"frozen",True,create=True), patch.object(w,"check_update"), patch.object(
+                    w,"apply_update") as install, patch.object(store,"server_host",return_value=a.host):
+                send("update")
+                w.update_result(None)
+                self.assertFalse(w.ctl.stop.is_set())
+                send("update")
+                w.update_result(ValueError())
+                self.assertFalse(w.ctl.stop.is_set())
+                send("update")
+                w.update_result("4.2.1")
+                w.update_tick()
+                self.assertTrue(w.ctl.stop.is_set())
+                install.assert_not_called()
+                w.ctl.claimed = 2
+                w.tick()
+                w.update_tick()
+                install.assert_called_once_with(dict(version="4.2.1",host=a.host,config=dict(cfg,limit=5)))
+                w.pending_version = None
+                a.locked = True
+                self.assertNotEqual(send("restart"), "已执行")
+                w.ctl.service_until = time.monotonic()+60
+                a.ended("保护暂停 · ASIN · 连续两次 HTTP 503，已停止访问")
+                self.assertNotEqual(send("restart"), "已执行")
+                a.retry_after = 0
+                self.assertTrue(a.snapshot()["canRestart"])
+                cfg["shop"] = "CD1"
+                self.assertEqual(send("restart"), "已执行")
+                w.thread.join()
+                self.assertEqual(a.snapshot()["config"],dict(cfg,shop="CD2",limit=5))
+                w.tick()
+            w.close()
