@@ -127,3 +127,26 @@ class Device(unittest.TestCase):
                 self.assertEqual(a.snapshot()["config"],dict(cfg,shop="CD2",limit=5))
                 w.tick()
             w.close()
+
+    def test_remote_update_before_first_task(self):
+        import sys
+        app = desk.QApplication.instance() or desk.QApplication([])
+        with tempfile.TemporaryDirectory() as folder, patch.object(desk, "DATA", Path(folder)):
+            w = desk.Window(store.History(":memory:"))
+            a = w.agent
+            a.host = "example"
+            w.remote.setChecked(True)
+            with patch.object(sys, "frozen", True, create=True), patch.object(w, "check_update"), patch.object(
+                    w, "apply_update") as install, patch.object(store, "server_host", return_value=a.host):
+                for result in (None, ValueError(), "4.2.2"):
+                    self.assertTrue(a.snapshot()["canUpdate"])
+                    self.assertEqual(a.apply(dict(action="update", job=0, session=a.session)), "已接收更新请求")
+                    w.update_tick()
+                    install.assert_not_called()
+                    w.update_result(result)
+                    w.update_tick()
+                    w.update_tick()
+                    self.assertFalse(w.active)
+                    self.assertFalse(a.phase)
+                install.assert_called_once_with(None)
+            w.close()

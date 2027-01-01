@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.2.0"
+VERSION = "4.2.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -253,6 +253,7 @@ class Window(QMainWindow):
         super().__init__()
         self.db = db
         self.busy = False
+        self.cooldown = self.standby = None
         self.active = False
         self.closing = False
         self.quit_all = False
@@ -1289,6 +1290,7 @@ class Window(QMainWindow):
                 self.managing = False
                 self.active = self.busy = False
                 self.agent.ended(v)
+                self.cooldown = self.standby = None
                 self.idle_channels()
                 self.slots.clear()
                 self.buttons()
