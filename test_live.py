@@ -40,6 +40,19 @@ class BrowserCtx(Ctx):
 
 
 class RateTests(unittest.TestCase):
+    def test_final_failures_in_window(self):
+        h = live.ReadHealth()
+        for t in (0, 160):
+            self.assertIsNone(h.record(True,t))
+            h.record(False,t+1)
+        self.assertIsNone(h.record(True,301))
+        h.record(False,302)
+        self.assertEqual(h.record(True,303),"reduce")
+        self.assertEqual(h.record(True,304),None)
+        self.assertEqual(h.record(True,305),"backoff")
+        self.assertEqual(h.record(True,306),"backoff")
+        self.assertEqual(h.record(True,307),"stop")
+
     def setUp(self):
         clock = patch("live.time.monotonic", return_value=1000)
         self.clock = clock.start()
@@ -271,8 +284,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("保护暂停", msg)
         self.assertFalse(calls)
 
-    async def run_live(self, read, n=9, rpm=6):
-        j = live.create(self.db, "CD1", dict(cfg, slots=6, rpm=rpm), n)
+    async def run_live(self, read, n=9, rpm=6, slots=6):
+        j = live.create(self.db, "CD1", dict(cfg, slots=slots, rpm=rpm), n)
         with patch.object(runner, "Pace", return_value=self.pace):
             await live.pump(
                 self.db, j, self.ctl, lambda *args: None, Ctx(), self.c, read
@@ -532,21 +545,16 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         bug = ValueError("unexpected parser error")
         self.assertIs(lab.classify_page_error(bug), bug)
 
-    async def test_overnight_failure_autoresumes_after_cooldown(self):
+    async def test_one_network_failure_no_global_cooldown(self):
         async def read(page, a, *args):
             if self.c.claimed == 1:
                 raise lab.PageError("Page.goto: net::ERR_FAILED at https://www.amazon.fr/dp/B01DEFB65K?psc=1")
             return dict(fake(a), shipper="Amazon")
-        task = asyncio.create_task(self.run_live(read, 2))
-        for _ in range(150):
-            if self.c.receipts:
-                break
-            await asyncio.sleep(.01)
-        self.assertEqual(self.c.claimed, 1)
-        self.assertGreater(self.pace.next, time.monotonic() + 25)
+        interval = self.pace.interval
+        rows = await asyncio.wait_for(self.run_live(read, 2, slots=1), 5)
         self.assertFalse(self.ctl.stop.is_set())
-        self.pace.next = 0
-        await asyncio.wait_for(task, 3)
+        self.assertEqual(self.pace.interval, interval)
+        self.assertEqual(rows[0][2]["outcome"], "read")
         self.assertEqual([r["result"] for r in self.c.receipts], ["error", "ok"])
         failed = self.c.receipts[0]
         self.assertIn("ERR_FAILED", failed["note"])
@@ -556,7 +564,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_persistent_faults_still_stop(self):
         pauses = []
         async def read(*args):
-            raise lab.PageError("net::ERR_FAILED")
+            raise lab.ItemIssue("页面未稳定")
         def emit(k, v):
             if k == "cooldown":
                 pauses.append(round(v[1]-time.monotonic()))
@@ -565,7 +573,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         j = live.create(self.db, "CD1", dict(cfg, slots=1, rpm=6), 10)
         with patch.object(runner, "Pace", return_value=self.pace):
             await asyncio.wait_for(live.pump(self.db, j, self.ctl, emit, Ctx(), self.c, read), 3)
-        self.assertEqual(pauses, [30,60,300,300])
+        self.assertEqual(pauses, [30,60])
         self.assertTrue(self.ctl.stop.is_set())
         self.assertEqual(len(self.c.receipts), 5)
 
@@ -576,7 +584,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ctl.stop.is_set())
         self.assertEqual(self.c.receipts[0]["result"], "error")
         self.assertNotIn("pageMissing", self.c.receipts[0])
-        self.assertGreater(self.pace.next, time.monotonic()+25)
+        self.assertLess(self.pace.next, time.monotonic()+5)
 
     async def test_report_deadline_and_backoff(self):
         from unittest.mock import Mock, AsyncMock, call

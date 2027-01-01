@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.5.0"
+VERSION = "4.5.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -798,6 +798,7 @@ class Window(QMainWindow):
         self.last = {}
         self.started = 0
         self.session = 0
+        self.outcomes = dict(business=0, read=0, report=0)
         self.rate = 0
         self.logbox.setPlainText(
             "\n".join(
@@ -1128,6 +1129,7 @@ class Window(QMainWindow):
         self.slotsview.setRowCount(self.parameters["slots"])
         self.started = time.monotonic()
         self.session = 0
+        self.outcomes = dict(business=0, read=0, report=0)
         self.rate = 0
         self.buttons()
         self.tabs.setCurrentIndex(0)
@@ -1294,6 +1296,8 @@ class Window(QMainWindow):
                     if self.tabs.currentIndex() == 5:
                         self.timing_summary()
                 self.session += 1
+                if r.get("outcome") in self.outcomes:
+                    self.outcomes[r["outcome"]] += 1
                 self.done += 1
                 self.warn += self.warning(r)
                 self.errors += r["result"] == "error"

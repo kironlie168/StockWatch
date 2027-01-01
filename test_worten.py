@@ -46,8 +46,42 @@ class TestWorten(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(item.get('lease' if attr else 'receipt'))
             self.assertFalse(q.pending)
 
+    def test_visible_country(self):
+        self.assertTrue(worten.is_portugal(["Enviar a Portugal"]))
+        for labels in ([],["España"],["Portugal","Madrid"],["Portugal / España"]):
+            self.assertFalse(worten.is_portugal(labels))
+
+    async def test_failed_business_receipt_is_not_transport(self):
+        cli=Mock(shop="WT3")
+        q=worten.Queue(cli,True)
+        q.pending.add("1")
+        cli.call.return_value=dict(ok=True,shop="WT3",result=dict(ok=0,failed=1,rejected=0))
+        row=dict(asin=asin,result="ok",_detail={"note":"新品库存未确认"})
+        await q.report(dict(asin=asin,id=1,lease="abcd"),row,time.monotonic()+300,None)
+        self.assertEqual(row["outcome"],"business")
+
     def test_reject(self):
         with self.assertRaises(ValueError):
             worten.Queue(Mock(shop='CD1'),False)
         with self.assertRaises(ValueError):
             worten.Queue(Mock(shop='WT3'),True).call("claim",{})
+
+    async def test_saved_country_requires_reload(self):
+        async with lab.async_playwright() as pw:
+            browser = await pw.chromium.launch(channel="chrome",headless=True)
+            try:
+                p = await browser.new_page()
+                doc = '''<meta charset=utf-8><span id=glow-ingress-line2>España</span>
+                <span id=contextualIngressPtLabel_deliveryShortLine hidden>España</span>
+                <button id=nav-global-location-popover-link>change</button>
+                <select id=GLUXCountryList><option value=ES>España</option><option value=PT>Portugal</option></select>
+                <button id=GLUXConfirmClose onclick="localStorage.pt=document.querySelector('select').value">OK</button>
+                <script>if(localStorage.pt==='PT')document.querySelector('span').textContent='Portugal'</script>'''
+                await p.route("**/*", lambda r:r.fulfill(content_type='text/html',body=doc))
+                self.assertEqual(await worten.locate(p),"已设置并复核")
+                self.assertEqual(await worten.locate(p),"已沿用")
+                doc = doc.split('<script>')[0]
+                with self.assertRaises(lab.Halt):
+                    await worten.locate(p)
+            finally:
+                await browser.close()

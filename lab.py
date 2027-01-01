@@ -289,20 +289,20 @@ async def locate(p):
     return "已设置" if changed else "已沿用"
 
 
-async def launch(pw, light=False, *, persistent=False, profile=None):
+async def launch(pw, light=False, *, persistent=False, profile=None, locale="fr-FR"):
     # Old callers may pass light=True. Always use visible Chrome and normal resource loading.
     if persistent:
         profile = profile or PROFILE
         profile.mkdir(parents=True, exist_ok=True)
         ctx = await pw.chromium.launch_persistent_context(
             str(profile), channel="chrome", headless=False, chromium_sandbox=True,
-            locale="fr-FR", no_viewport=True,
+            locale=locale, no_viewport=True,
             ignore_default_args=["--disable-extensions", "--disable-component-extensions-with-background-pages",
                                  "--disable-component-update", "--disable-background-networking"],
         )
     else:
         browser = await pw.chromium.launch(channel="chrome", headless=False, chromium_sandbox=True)
-        ctx = await browser.new_context(locale="fr-FR", no_viewport=True)
+        ctx = await browser.new_context(locale=locale, no_viewport=True)
     ctx.set_default_timeout(9000)
     return ctx
 
@@ -316,7 +316,7 @@ async def manage_environment(action, wt=False):
     tmp.mkdir(exist_ok=True)
     os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
     async with async_playwright() as pw:
-        ctx = await launch(pw, persistent=True)
+        ctx = await launch(pw, persistent=True, locale="es-ES" if wt else "fr-FR")
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             if action == 1:

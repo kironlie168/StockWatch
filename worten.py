@@ -32,30 +32,71 @@ async def guard(page, status, headers):
         raise lab.Halt(f"HTTP {status} · 已停止访问")
 
 
+DEST = "#glow-ingress-line2:visible, #contextualIngressPtLabel_deliveryShortLine:visible"
+
+
+def is_portugal(labels):
+    labels = [" ".join(x.split()) for x in labels if x.strip()]
+    return bool(labels) and all(re.search(r"\bPortugal\b", x, re.I) and not re.search(
+        r"\b(?:España|Spain|Francia|France|Alemania|Italia|China|Bélgica|Madrid|Barcelona)\b", x, re.I)
+        for x in labels)
+
+
+async def stable_destination(page, seconds):
+    deadline = time.monotonic() + seconds
+    previous = None
+    while time.monotonic() < deadline:
+        try:
+            values = await page.locator(DEST).all_inner_texts()
+            if values == previous and is_portugal(values):
+                await guard(page, 200, {})
+                return True
+            previous = values
+        except lab.PageError:
+            if page.is_closed():
+                raise
+        await asyncio.sleep(.35)
+    return False
+
+
 async def locate(page):
-    response = await page.goto(SITE + "/", wait_until="domcontentloaded", timeout=35000)
-    await guard(page, response.status if response else 0, {})
-    dest = page.locator("#glow-ingress-line2").filter(has_text=re.compile(r"\bPortugal\b", re.I))
-    if await dest.count():
+    async def home():
+        res = await page.goto(SITE + "/", wait_until="domcontentloaded", timeout=22000)
+        await guard(page, res.status if res else 0, res.headers if res else {})
+    await home()
+    if await stable_destination(page, 2):
         return "已沿用"
-    decline = page.locator("#sp-cc-rejectall")
-    if await decline.is_visible():
-        await decline.click()
     try:
-        await page.locator("#nav-global-location-popover-link").click(timeout=6000)
-        country = page.locator('#GLUXCountryList,select[name="countryCode"]').first
-        await country.select_option(value="PT", force=True, timeout=6000)
-        await asyncio.sleep(1)
-        for sel in ("#GLUXConfirmClose", "#GLUXConfirmClose-announce", "#GLUXDoneButton input",
-                    ".a-popover-footer .a-button-primary input"):
-            if await page.locator(sel).first.is_visible():
-                await page.locator(sel).first.click()
-                break
-        await dest.wait_for(timeout=9000)
-    except Exception as exc:
-        raise lab.Halt("请在星桥 Chrome 的 Amazon.es 收货国家选择 Portugal 后重试，未领取任务") from exc
-    await guard(page, 200, {})
-    return "已设置"
+        decline = page.locator("#sp-cc-rejectall")
+        if await decline.is_visible():
+            await decline.click(timeout=2500)
+        await page.locator("#nav-global-location-popover-link:visible, #nav-global-location-slot a:visible, #contextualIngressPt:visible").first.click(timeout=6000)
+        country = page.locator('select#GLUXCountryList,select[name="countryCode"],select[name="GLUXCountryList"]').first
+        try:
+            await country.wait_for(state="attached",timeout=4500)
+            option = await country.evaluate("""s=>Array.from(s.options).find(o=>o.value==='PT' ||
+              /^Portugal$/i.test(o.text.trim()))?.value""")
+            await country.select_option(value=option or "PT", force=True, timeout=3500)
+        except lab.PageTimeout:
+            await page.locator('#GLUXCountryListDropdown:visible,#GLUXCountryList + span:visible,.a-popover:visible .a-dropdown-prompt:visible').first.click(timeout=3000)
+            await page.locator('.a-popover:visible a:visible,[role="option"]:visible').filter(
+                has_text=re.compile(r'^\s*Portugal\s*$',re.I)).first.click(timeout=3000)
+        await asyncio.sleep(.8)
+        confirm = page.locator('#GLUXConfirmClose:visible,#GLUXConfirmClose-announce:visible,#GLUXDoneButton input:visible,.a-popover-footer .a-button-primary input:visible').first
+        try:
+            await confirm.click(timeout=3200)
+        except lab.PageTimeout:
+            pass  # Some layouts submit on selection.
+        await stable_destination(page, 1.5)
+    except lab.PageError:
+        if page.is_closed():
+            raise
+        await guard(page, 200, {})
+    # A saved country can leave the old header unchanged until navigation.
+    await home()
+    if not await stable_destination(page, 6):
+        raise lab.Halt("重开西班牙站后未确认 Portugal，请手动检查配送国家，未领取任务")
+    return "已设置并复核"
 
 
 # Capture HTML, identity and visible plugin panels from the same document.
@@ -165,8 +206,9 @@ class Queue:
         try:
             res = await page.goto(self.rules.offer_url(asin), wait_until="domcontentloaded", timeout=40000)
         except Exception as exc:
-            if page.is_closed():
-                raise
+            issue = lab.classify_page_error(exc)
+            if page.is_closed() or isinstance(issue, lab.Halt):
+                raise issue
             raise lab.ItemIssue("页面打不开（网络或超时）") from exc
         status = res.status if res else 0
         await guard(page, status, res.headers if res else {})
@@ -179,7 +221,13 @@ class Queue:
             await guard(page,status,{})
             snap = await page.evaluate(SNAPSHOT,[asin, paths])
             today = (self.clock + timedelta(seconds=time.monotonic()-self.started)).date()
-            data = await asyncio.to_thread(parse, self.rules, asin, snap, days, today)
+            try:
+                data = await asyncio.to_thread(parse, self.rules, asin, snap, days, today)
+            except (lab.Halt,lab.ItemIssue) as exc:
+                if i < 2 and str(exc).startswith(("未读取到配送地","无法确认配送至葡萄牙")):
+                    prior = None
+                    continue
+                raise
             if page.url != snap[0]:
                 raise lab.ItemIssue("商品地址在读取时变化")
             note = data.get("note","")
@@ -250,9 +298,15 @@ class Queue:
         self.pending.discard(str(task["id"]))
         transient = row["result"] == "error"
         row["note"] = item.get("note") or row.get("note","")
+        if result.get("skipped"):
+            row["outcome"] = "report"
+        elif transient:
+            row["outcome"] = "read"
+        elif failed or result.get("partial") or item.get("issue") or item.get("stock")==0 or item.get("delivery")==0 or item.get("thirdParty"):
+            row["outcome"] = "business"
         row["label"] = label
         row["result"] = ("error" if transient or result.get("skipped") else
                          "empty" if item.get("thirdParty") or item.get("missingPage") or item.get("redirectAsin")
                          or item.get("stock")==0 else "late" if item.get("delivery")==0 else
-                         "error" if failed else "ok")
+                         "empty" if failed else "ok")
         return label

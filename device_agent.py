@@ -268,6 +268,7 @@ class Agent:
                     config=config,
                     cpu=round(psutil.cpu_percent()), memory=round(psutil.virtual_memory().percent),
                     done=w.session if active else 0, errors=w.errors if active else 0,
+                    outcomes=dict(w.outcomes) if active and hasattr(w,"outcomes") else dict(business=0,read=0,report=0),
                     rate=round(len(w.recent_valid)*60/max(15,min(300,time.monotonic()-w.started)),1) if active else 0,
                     inflight=len(w.slots) if active else 0, detail=detail)
 

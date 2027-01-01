@@ -42,6 +42,28 @@ REPORT_RETRIES = (2, 4, 8)
 RESTART_DELAYS = (10, 30, 60)
 
 
+class ReadHealth:
+    """Count final outcomes, never the individual attempts of a retry."""
+    def __init__(self):
+        self.failures = []
+        self.streak = 0
+
+    def record(self, failed, now):
+        if not failed:
+            self.streak = 0
+            return
+        self.streak += 1
+        self.failures = [t for t in self.failures if now - t < 300] + [now]
+        if self.streak >= 5:
+            return "stop"
+        if self.streak >= 3:
+            self.failures.clear()
+            return "backoff"
+        if len(self.failures) >= 3:
+            self.failures.clear()
+            return "reduce"
+
+
 class AdaptiveRate:
     """One shared rate for all lanes. Only future claims are throttled."""
 
@@ -436,7 +458,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             else:
                 stages["guard"] = elapsed
 
-    claimed = done = errors = consecutive_503 = read_errors = claim_failures = 0
+    claimed = done = errors = consecutive_503 = claim_failures = 0
+    health = ReadHealth()
     empty_polls = 0
     waiting = False
     drained = False
@@ -472,7 +495,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             emit("cooldown", (reason, pace.next))
 
     async def lane(i):
-        nonlocal claimed, done, errors, consecutive_503, read_errors, pause_generation, claim_failures
+        nonlocal claimed, done, errors, consecutive_503, pause_generation, claim_failures
         nonlocal empty_polls, waiting, drained
         page = None
         async def close_tab(already_failed=False):
@@ -641,6 +664,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                                 open_product(i, page, a, t["deliveryDays"], stages),
                                 min(65, max(1, deadline - time.monotonic() - 15)),
                             )
+                            if wt and r.get("_trace") and r.get("note")=="页面加载不完整" and not transient_retried and not retried_503:
+                                raise lab.ItemIssue("商品页临时加载失败 · 页面不完整")
                             if (attempt_generation == speed.generation and r.get("asin") == a
                                     and r.get("result") in ("ok", "empty", "late")):
                                 consecutive_503 = 0
@@ -675,15 +700,21 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             stages["firstAttempt"] = now - started
                             started_read = now
                             log(f"{a} · HTTP 503 后低速重试")
-                        except lab.ItemIssue as exc:
+                        except (lab.ItemIssue, lab.PageError, TimeoutError) as raw:
+                            exc = lab.classify_page_error(raw)
+                            if not isinstance(exc, lab.ItemIssue):
+                                raise exc
                             # Only explicit transient document failures. Never replay
                             # a challenge, uncertain identity, transport or CD error.
                             if retried_503 or transient_retried or not str(exc).startswith((
                                 "商品页临时加载失败", "商品页未响应", "商品页无响应",
+                                "页面打不开（网络或超时）","商品页网络加载失败","商品页加载或读取超时",
                                 "商品页加载超时", "商品文档在初检期间发生变化",
                                 "商品页跳转未完成",
                             )):
                                 raise
+                            if disconnected() or page.is_closed():
+                                raise exc
                             transient_retried = True
                             readers.pop(i, None)
                             pace.notify()
@@ -707,6 +738,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                                 raise exc
                             log(f"{a} · {runner.short(exc)} · 原任务重试一次")
                             stages["firstAttempt"] = time.monotonic() - started
+                            started_read = time.monotonic()
                     if r.get("asin") != a:
                         raise lab.ItemIssue("商品编号不匹配")
                 except Exception as exc:
@@ -742,14 +774,26 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         operatorIssue=not isinstance(issue, lab.ItemIssue),
                         note="Python 读取异常 · " + reason,
                     )
-                read_errors = read_errors + 1 if r.get("result") == "error" else 0
-                if read_errors >= 3:
-                    read_errors = 0
-                    pace.next = max(pace.next, time.monotonic() + 300)
-                    log("连续三次读取异常，暂停新领取 5 分钟")
-                    emit("status", "连续三次读取异常，暂停新领取 5 分钟")
-                if r["result"] == "error" and not handled_503:
-                    backoff("读取异常")
+                read_failed = r["result"] == "error"
+                if not handled_503:
+                    if read_failed and r.get("operatorIssue"):
+                        if not ctl.stop.is_set():
+                            backoff("浏览器或连接异常")
+                    else:
+                        now = time.monotonic()
+                        action = health.record(read_failed, now)
+                        if action == "stop":
+                            stop("连续 5 件读取异常，停止领取并等待人工检查")
+                        elif action == "backoff":
+                            backoff("连续多件读取异常")
+                        elif action == "reduce":
+                            speed.interrupt()
+                            speed.recovering = True
+                            speed.change(max(1, speed.rate * 3 // 4), "5 分钟内 3 件读取异常", now)
+                        elif read_failed:
+                            speed.normal_since = None
+                            log(f"{a} · 单件读取失败，不调整整机速度")
+                r["outcome"] = "read" if read_failed else "business" if r["result"] != "ok" else "ok"
                 opened = readers.pop(i, None)
                 pace.notify()
                 if speed.rate <= 10 or (opened is not None and time.monotonic() - opened >= SLOW_PAGE):
@@ -761,17 +805,19 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 except Conflict as e:
                     backoff("回传冲突")
                     ack = "未写入 · " + runner.short(e)
-                    r = dict(r, result="error", label="回传冲突")
+                    r = dict(r, result="error", outcome="report", label="回传冲突")
                     errors += 1
                     if errors >= 3:
                         stop("连续回传冲突，已停止领取")
                 except Exception as e:
                     ack = "未确认 · " + runner.short(e)
-                    r = dict(r, result="error", label="回传异常")
+                    r = dict(r, result="error", outcome="report", label="回传异常")
                     stop(ack)
                 else:
                     errors = 0
-                    if (r["result"] != "error"
+                    if r["outcome"] == "ok" and r["result"] != "ok":
+                        r["outcome"] = "business"
+                    if (r["outcome"] in ("ok","business")
                             and attempt_generation == speed.generation
                             and not ctl.pause.is_set() and pause_generation == ctl.pause.generation):
                         speed.success(time.monotonic() - started_read)
@@ -924,7 +970,7 @@ async def execute(j, ctl, emit, path=None):
                     await asyncio.to_thread(client.probe)
                     if ctl.stop.is_set():
                         return None
-                ctx = await lab.launch(pw, persistent=True)
+                ctx = await lab.launch(pw, persistent=True, **({"locale":"es-ES"} if wt else {}))
                 if ctl.stop.is_set():
                     return None
                 first = ctx.pages[0] if ctx.pages else await ctx.new_page()
