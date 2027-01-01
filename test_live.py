@@ -600,17 +600,60 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c.receipts[0]["operatorIssue"])
         self.assertEqual(self.c.receipts[0]["result"], "error")
 
-    async def test_gap_slows_but_empty_does_not(self):
+    async def test_gaps_do_not_throttle_or_stop(self):
         async def read(page, a, *args):
             return dict(fake(a), result="empty", label="待复核", note="缺项清零 · 库存未获取")
-        await self.run_live(read, 1)
-        self.assertAlmostEqual(self.pace.interval, 60 / 2)
+        before = self.pace.interval
+        await self.run_live(read, 4)
+        self.assertFalse(self.ctl.stop.is_set())
+        self.assertEqual(self.pace.interval, before)
+        self.assertEqual([r["result"] for r in self.c.receipts], ["empty"] * 4)
         async def empty(page, a, *args):
             return dict(fake(a), result="empty", label="缺货", note="明确缺货")
         self.pace.next = 0
         self.pace.interval = 60 / 4
         await self.run_live(empty, 1)
         self.assertAlmostEqual(self.pace.interval, 60 / 4)
+
+    async def test_503_retry_same_item_and_stop_only_on_repeat(self):
+        calls = []
+        async def read(page, asin, *args):
+            calls.append(asin)
+            if len(calls) != 2:
+                raise lab.ServiceUnavailable()
+            return dict(fake(asin), shipper="Amazon")
+        delays = []
+        j = live.create(self.db, "CD1", dict(cfg, slots=1, rpm=6), 5)
+        def emit(kind, value):
+            if kind == "cooldown":
+                delays.append(round(value[1]-time.monotonic()))
+            if kind in ("row", "cooldown"):
+                self.pace.next = 0
+        with patch.object(runner, "Pace", return_value=self.pace):
+            msg = await asyncio.wait_for(live.pump(self.db,j,self.ctl,emit,Ctx(),self.c,read), 5)
+        self.assertEqual(delays,[30,60])
+        self.assertIn("连续两次 HTTP 503", msg)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.c.claimed, 2)
+        self.assertEqual([r["result"] for r in self.c.receipts], ["ok","error"])
+
+    async def test_two_lanes_503_stop_without_more_claims(self):
+        barrier = asyncio.Barrier(2)
+        async def read(*args):
+            await barrier.wait()
+            raise lab.ServiceUnavailable()
+        msg = await self.recovery(BrowserCtx(), None, read, limit=6)
+        self.assertIn("连续两次 HTTP 503", msg)
+        self.assertEqual(self.c.claimed, 2)
+        self.assertEqual([r["result"] for r in self.c.receipts],["error","error"])
+
+    async def test_503_respects_long_retry_after(self):
+        async def read(*args):
+            raise lab.ServiceUnavailable(180)
+        await self.run_live(read, 1)
+        self.assertFalse(self.ctl.stop.is_set())
+        self.assertGreater(self.pace.next, time.monotonic()+175)
+        self.assertEqual(self.c.receipts[0]["result"], "error")
 
     async def test_retry_reduces_claim_rate(self):
         call = self.c.call

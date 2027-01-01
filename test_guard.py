@@ -74,6 +74,16 @@ class Guard(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(lab.ItemIssue if code in lab.TRANSIENT_HTTP else lab.Halt):
                             await lab.one(p, "B01DEFB65K", 5, True)
                         await p.unroute("**/*")
+                for body, expected in [("temporary", True), ("Access denied", False),
+                                       ("<title>Robot Check</title>", False)]:
+                    await p.route("**/*", lambda r: r.fulfill(status=503, body=body,
+                        headers={"Retry-After":"90"}, content_type="text/html"))
+                    with self.assertRaises(lab.Halt) as raised:
+                        await lab.one(p, "B01DEFB65K", 5, True, on_early=lambda:None)
+                    self.assertEqual(isinstance(raised.exception, lab.ServiceUnavailable),expected)
+                    if expected:
+                        self.assertEqual(raised.exception.delay,90)
+                    await p.unroute("**/*")
                 await p.route("**/*", lambda r: r.fulfill(
                     status=502, content_type="text/html", body="<title>Robot Check</title>"))
                 with self.assertRaisesRegex(lab.Halt, "验证页"):

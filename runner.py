@@ -123,17 +123,12 @@ async def batch(db, j, ctl, emit, ctx, pace, read=lab.one):
                 if warn:
                     log(a + " · " + r["note"])
                 # Explicit no-offer messages are business findings, not broken pages.
-                known_empty = r["result"] == "empty" and r.get("note", "").startswith(
-                    (
-                        "缺项清零 · 无主报价 · 仅显示其他购买选项",
-                        "缺项清零 · 未确认新品报价，已排除二手或订阅选项",
-                    )
-                )
+                known_empty = r["result"] == "empty" and r.get("note", "").startswith("缺项清零")
                 streak = streak + 1 if warn and not known_empty else 0
                 db.record(j, a, r)
                 emit("row", (a, r))
                 if streak >= 3:
-                    protect("连续 3 件异常或缺项，请检查页面后再继续")
+                    protect("连续 3 件读取异常，请检查页面后再继续")
         except Exception as e:
             if isinstance(e, BrowserError) and not ctx.browser.is_connected():
                 raise

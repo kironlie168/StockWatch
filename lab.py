@@ -46,6 +46,25 @@ class Halt(Exception):
     pass
 
 
+class ServiceUnavailable(Halt):
+    """Only an ordinary 503 document, never a login or challenge."""
+    def __init__(self, delay=0):
+        super().__init__("HTTP 503 · 服务暂不可用")
+        self.delay = delay
+
+
+def retry_after(value):
+    if not value:
+        return 0
+    from email.utils import parsedate_to_datetime
+    try:
+        if value.strip().isdigit():
+            return int(value)
+        return max(0, int(parsedate_to_datetime(value).timestamp() - time.time()) + 1)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 class ItemIssue(Exception):
     """Discard this item's evidence. Do not stop other lanes or modify stock."""
 
@@ -78,7 +97,7 @@ def classify_page_error(exc):
     return exc
 
 
-async def guard(page, status, postal=True, *, check_missing=False):
+async def guard(page, status, postal=True, *, check_missing=False, service_error=False):
     if status != 200 and not (check_missing and status == 404):
         raise Halt(f"HTTP {status}，已停止访问")
     u = urlsplit(page.url)
@@ -105,9 +124,9 @@ async def guard(page, status, postal=True, *, check_missing=False):
         raise Halt("登录页，已停止访问")
     if challenge or re.search("captcha|robot check", title, re.I):
         raise Halt("验证页，已停止访问")
-    if u.path.startswith("/errors/") or re.search(
-        "toutes nos excuses|désolé|sorry|access denied", title, re.I
-    ):
+    if (re.search("access denied|too many requests|accès refusé", title, re.I)
+            or (not service_error and (u.path.startswith("/errors/") or
+                re.search("toutes nos excuses|désolé|sorry", title, re.I)))):
         raise Halt("站点错误页，已停止访问 · " + title[:70])
     if (
         postal
@@ -165,7 +184,7 @@ async def navigate(p, url, *, early=None):
             else:
                 async with asyncio.timeout(45):
                     res = await p.goto(url, wait_until="commit", timeout=45000)
-                    if res and res.status in PROTECTED_HTTP:
+                    if res and res.status in PROTECTED_HTTP and res.status != 503:
                         raise Halt(f"HTTP {res.status}，已停止访问")
                     count = responses.qsize()
                     if res and res.status == 200 and responses.qsize() == 1:
@@ -458,7 +477,7 @@ async def one(p, a, days, detail=False, *, on_ready=None, on_early=None, attribu
     def response(res):
         if (res.status in PROTECTED_HTTP and res.request.is_navigation_request()
                 and res.frame == p.main_frame):
-            blocked.append(res.status)
+            blocked.append(res)
     p.on("response", response)
     try:
         def early():
@@ -480,7 +499,19 @@ async def one(p, a, days, detail=False, *, on_ready=None, on_early=None, attribu
     finally:
         p.remove_listener("response", response)
         if blocked:
-            raise Halt(f"HTTP {blocked[0]}，已停止访问")
+            for response in blocked:
+                if response.status != 503:
+                    raise Halt(f"HTTP {response.status}，已停止访问")
+            try:
+                await guard(p, 200, False, service_error=True)
+                body = plain(await p.locator("body").inner_text(timeout=2500))
+                if re.search(r"captcha|robot check|access denied|not a robot|automated access|"
+                             r"enter the characters|saisissez les caracteres|acces refuse|"
+                             r"too many requests|unusual traffic|vous n.etes pas un robot", body):
+                    raise Halt("HTTP 503 · 验证页或访问受限，已停止访问")
+            except (PageError, TimeoutError) as exc:
+                raise Halt("HTTP 503 · 页面无法安全核验") from exc
+            raise ServiceUnavailable(max(retry_after(r.headers.get("retry-after")) for r in blocked))
 
 
 async def verify_redirect(p, task, row):
