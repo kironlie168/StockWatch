@@ -9,6 +9,7 @@ from pathlib import Path
 
 import psutil
 import store
+import routes
 
 BEACON = b"AtlasRelay/Center/1"
 LAN = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -54,13 +55,12 @@ def formatted(pem):
                      for start in (0, 32))
 
 
-def peer(host, context):
-    with socket.create_connection((host, 8795), timeout=3) as raw:
-        with context.wrap_socket(raw, server_hostname=host) as conn:
-            return conn.getpeercert(binary_form=True)
+def peer(host, context, profile=None):
+    with routes.connect(host, 8795, context, 3, bootstrap=True, profile=profile) as conn:
+        return conn.getpeercert(binary_form=True)
 
 
-def fetch(host):
+def fetch(host, profile=None):
     ip = IPv4Address(host)
     if not any(ip in net for net in LAN):
         raise ValueError("自动获取只支持局域网 IPv4 地址")
@@ -68,10 +68,10 @@ def fetch(host):
     first = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     first.check_hostname = False
     first.verify_mode = ssl.CERT_NONE
-    der = peer(host, first)
+    der = peer(host, first, profile)
     pem = ssl.DER_cert_to_PEM_cert(der).encode("ascii")
     trusted = store.cert_context(pem)
-    if peer(host, trusted) != der:
+    if peer(host, trusted, profile) != der:
         raise ValueError("连接期间证书发生变化，请联系管理员")
     return pem
 
@@ -98,6 +98,8 @@ def legacy():
 def candidates(address=""):
     if address is None:
         hosts = listen()
+        if not hosts and routes.PROFILE:
+            return [routes.PROFILE["lan"]]
         if not hosts:
             raise ValueError("未收到局域网广播。确认在同一网络，或输入 IP 后点击获取证书。")
         return hosts
@@ -107,6 +109,8 @@ def candidates(address=""):
         return [store.server_host()]
     except ValueError:
         pass
+    if routes.PROFILE:
+        return [routes.PROFILE["lan"]]
     old = list(legacy())
     if old:
         return [old[0][0]]
@@ -129,7 +133,7 @@ def match(host, pem):
             if fingerprint(crt) != pin:
                 raise ValueError("证书与旧版不符，已停止连接。请联系管理员核实。")
             return True
-    return False
+    return host == routes.PROFILE.get("lan") and pin == routes.PROFILE.get("pin")
 
 
 def reuse(host, pem):

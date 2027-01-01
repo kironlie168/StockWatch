@@ -2,7 +2,7 @@
 
 import asyncio, hashlib, json, os, re, secrets, socket, ssl, time, urllib.request, urllib.error
 from pathlib import Path
-import lab, runner, store
+import lab, runner, store, routes
 
 NAME = "Python-" + socket.gethostname()[:20] + "-FR"
 PRESETS = {"稳速": 10, "标准": 15, "快速": 18, "高速": 22}
@@ -131,6 +131,10 @@ class Pairing(Exception):
     pass
 
 
+class PendingPair(Pairing):
+    pass
+
+
 class Busy(OSError):
     """CD explicitly rejected this operation before processing it."""
 
@@ -177,6 +181,8 @@ class Client:
         folder = store.DATA
         folder.mkdir(parents=True, exist_ok=True)
         host = store.server_host()
+        if not routes.PROFILE and (folder / "atlas-site.json").is_file():
+            routes.PROFILE = routes.load()
         self.server = f"https://{host}:8794"
         self.center = f"https://{host}:8795"
         self.ctx = store.server_context()
@@ -194,13 +200,14 @@ class Client:
         self.device = hashlib.sha256(self.secret.encode()).hexdigest()
 
     def call(self, op, body):
-        if op not in ("claim", "report", "heartbeat", "pair"):
+        if op not in ("claim", "report", "heartbeat", "pair", "site"):
             raise ValueError("接口错误")
         req = urllib.request.Request(
-            (self.center + "/api/robot/" + op if op in ("heartbeat","pair") else
+            (self.center + "/api/robot/" + op if op in ("heartbeat","pair","site") else
              self.server + "/api/robot/" + ("attributes/" if body.get("purpose") == enrichment.PURPOSE else "") + op + "?shop=" + self.shop),
             json.dumps(body).encode(),
             {
+                **({"X-Atlas-Site": "1"} if op == "heartbeat" and not routes.PROFILE else {}),
                 "Authorization": "Bearer " + self.secret,
                 "Content-Type": "application/json",
             },
@@ -208,13 +215,20 @@ class Client:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             store.NoRedirect(),
-            urllib.request.HTTPSHandler(context=self.ctx),
+            routes.Handler(context=self.ctx),
         )
         try:
             with opener.open(req, timeout=5 if op == "heartbeat" else 15) as res:
                 result = json.load(res)
             if not isinstance(result, dict):
                 raise ValueError("服务响应异常")
+            if op in ("site","heartbeat","pair") and "site" in result:
+                try:
+                    site = result.pop("site")
+                    if site != routes.PROFILE:
+                        routes.save(site)
+                except (ValueError, OSError):
+                    pass  # A local profile write failure must not discard a command.
             return result
         except urllib.error.HTTPError as e:
             with e:
@@ -239,7 +253,7 @@ class Client:
         if result.get("code") != code or type(result.get("paired")) is not bool:
             raise ValueError("设备中心响应无效，请核对服务器")
         if not result["paired"]:
-            raise Pairing(f"配对码 {code} · 请在星桥设备中心 → 设备配对中允许，申请 10 分钟有效。允许后再检查一次。")
+            raise PendingPair(f"配对码 {code} · 请在设备中心 → 设备配对中允许，通过后自动连接")
         return code
 
     def probe(self):

@@ -164,7 +164,8 @@ class Device(unittest.TestCase):
                 self.assertEqual(req.host, f"192.0.2.1:{port}")
                 self.assertEqual(req.selector.split("?")[0],"/api/robot/"+op)
 
-    def test_probe_without_task(self):
+    @patch.object(store, "server_host", return_value="192.168.1.5")
+    def test_probe_without_task(self, host):
         import time
         app = desk.QApplication.instance() or desk.QApplication([])
         with tempfile.TemporaryDirectory() as folder, patch.object(desk, "DATA", Path(folder)), patch.object(
@@ -195,6 +196,17 @@ class Device(unittest.TestCase):
             client.return_value.check_pairing.side_effect = desk.live.Pairing("配对码 12345678")
             check(2, "配对码 12345678")
             self.assertFalse(w.agent.locked)
+            client.return_value.check_pairing.side_effect = desk.live.PendingPair("等待审批")
+            check(2, "等待审批")
+            self.assertTrue(w.pair_timer.isActive())
+            client.return_value.check_pairing.side_effect = None
+            w.poll_pair()
+            deadline = time.monotonic() + 3
+            while w.busy and time.monotonic() < deadline:
+                time.sleep(.01)
+                w.tick()
+            self.assertFalse(w.pair_timer.isActive())
+            self.assertIn("星桥设备中心已配对", w.status.text())
             w.agent.locked = True
             w.stream.put(("utility_end", "环境检查结束"))
             w.tick()

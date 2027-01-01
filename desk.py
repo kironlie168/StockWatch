@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.3.1"
+VERSION = "4.4.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -293,7 +293,7 @@ class Window(QMainWindow):
         )
         heading = line(v)
         self.activity = label(heading, "●  就绪", "section")
-        self.connection = btn(heading, "", lambda: self.options(2))
+        self.connection = btn(heading, "", lambda: self.options(2) if self.configured else self.probe())
         self.remote = QCheckBox("设备中心")
         heading.addWidget(self.remote)
         self.autorun = QCheckBox("登录自启")
@@ -378,7 +378,7 @@ class Window(QMainWindow):
                 ]:
                     label(l, title)
                     l.addWidget(field)
-                btn(l, "检查配对", self.probe)
+                btn(l, "一键配对", self.probe)
                 l.addStretch()
             else:
                 self.shop = combo(["CD1", "CD2"])
@@ -480,7 +480,19 @@ class Window(QMainWindow):
         if settings_error:
             self.status.setText(settings_error)
         from device_agent import Agent
+        self.pair_timer = QTimer(self)
+        self.pair_timer.setInterval(8000)
+        self.pair_timer.timeout.connect(self.poll_pair)
         self.agent = Agent(self, VERSION)
+
+    @staticmethod
+    def sync_site():
+        try:
+            host = store.server_host()
+            if (DATA / (host + ".dpapi")).is_file():
+                live.Client("CD1").call("site", {})
+        except Exception:
+            pass  # Offline or revoked devices never submit a new pairing request.
 
     def start_updates(self):
         self.check_timer = QTimer(self)
@@ -582,11 +594,11 @@ class Window(QMainWindow):
             host = store.server_host()
             if (DATA / (host + ".dpapi")).exists():
                 return
-            if not any(h == host for h, _, _ in preferences.pairing.legacy()):
-                return
+            self.probe()
+            return
         self.busy = True
         self.buttons()
-        self.status.setText("正在局域网查找 CD 服务器并核对证书…")
+        self.status.setText("正在连接设备中心 · 局域网优先，核验服务器证书…")
 
         def finish(result, message):
             self.discovery = None
@@ -594,11 +606,12 @@ class Window(QMainWindow):
             self.buttons()
             if result:
                 try:
-                    reused = preferences.configure(*result)
+                    preferences.configure(*result)
                     self.connection_state()
                     if not self.settings.exists():
                         self.mode.setCurrentIndex(2)
-                    message += " · 已沿用旧版配对" if reused else " · 请点击检查配对"
+                    self.probe()
+                    return
                 except (ValueError, OSError) as exc:
                     message = "无法保存连接 · " + str(exc)[:120]
             self.status.setText(message)
@@ -606,8 +619,8 @@ class Window(QMainWindow):
 
     def connection_state(self):
         self.configured = preferences.connected()
-        self.connection.setText("连接已配置  ›" if self.configured else "配置设备连接  ›")
-        self.connection.setToolTip("点击检查配对可向设备中心申请或核验授权。")
+        self.connection.setText("连接设置  ›" if self.configured else "一键配对  ›")
+        self.connection.setToolTip("点击一键配对申请授权，审批通过后自动连接。")
 
     def restore(self):
         if self.isMinimized():
@@ -690,7 +703,7 @@ class Window(QMainWindow):
             self.status.setText([
                 "粘贴 ASIN 或导入 TXT、CSV、XLSX，重复商品会自动合并。测试结果只保存在本机。",
                 "先读取运营池快照，确认样本后再访问商品页。不会领取正式任务。",
-                "先检查配对。正式盘点与影刀共用队列，回传可能触发调价、补货、清零或下架。",
+                "先点击一键配对。正式盘点与影刀共用队列，回传可能触发调价、补货、清零或下架。",
                 "只领取本店补属性任务。回传会更新图文和供货信息，CD 可能淘汰新品、清零或下架。",
             ][i])
         self.badge.setText("正式队列 · 回传 CD" if i >= 2 else "本地测试 · 不回传")
@@ -725,6 +738,9 @@ class Window(QMainWindow):
             self.live_rpm.setValue(self.cfg["speed"])
             self.connection_state()
             self.mode_changed()
+            if dlg.pending_site:
+                self.probe()
+                return
             self.status.setText("已保存设置 · 已沿用旧版配对" if dlg.imported else "已保存设置 · 新批次使用新参数，启动模式在下次打开时生效。")
 
     def import_file(self):
@@ -930,22 +946,47 @@ class Window(QMainWindow):
         self.thread = threading.Thread(target=work)
         self.thread.start()
 
-    def probe(self):
-        if not preferences.connected():
-            self.options(2)
+    def poll_pair(self):
+        if time.monotonic() >= self.pair_until or self.active or self.closing:
+            self.pair_timer.stop()
+            if not self.busy:
+                self.status.setText("配对等待已结束 · 可点击一键配对重新申请")
             return
+        if self.busy or QApplication.activeModalWidget():
+            return
+        if not preferences.connected() or store.server_host() != self.pair_host:
+            self.pair_timer.stop()
+            return
+        self.verify_pair()
+
+    def probe(self):
+        if self.busy or self.active:
+            return
+        self.pair_timer.stop()
+        if not preferences.connected():
+            self.auto_connect()
+            return
+        self.pair_host = store.server_host()
+        self.pair_until = time.monotonic() + 590
+        self.verify_pair()
+
+    def verify_pair(self):
         shop = self.live_shop.currentText()
         self.busy = True
         self.buttons()
-        self.status.setText("验证设备 · 不领取任务")
+        if not self.pair_timer.isActive():
+            self.status.setText("验证设备 · 不领取任务")
 
         def verify():
             try:
                 code = live.Client(shop).check_pairing()
-                msg = f"星桥设备中心已配对 · {live.NAME} · {code} · 盘点和补属性共用"
+                msg = f"星桥设备中心已配对 · {live.routes.channel()} · {live.NAME} · {code} · 盘点和补属性共用"
+            except live.PendingPair as exc:
+                self.stream.put(("pair_wait", str(exc)))
+                return
             except Exception as exc:
                 msg = runner.short(exc)
-            self.stream.put(("utility_end", msg))
+            self.stream.put(("pair_done", msg))
 
         threading.Thread(target=verify, daemon=True).start()
 
@@ -1278,6 +1319,14 @@ class Window(QMainWindow):
             elif k == "status":
                 if not self.ctl.stop.is_set() and not self.ctl.pause.is_set():
                     self.status.setText(v)
+            elif k in ("pair_wait", "pair_done"):
+                self.busy = False
+                self.buttons()
+                self.status.setText(v)
+                if k == "pair_wait":
+                    self.pair_timer.start()
+                else:
+                    self.pair_timer.stop()
             elif k == "utility_end":
                 # Pairing, Chrome checks and sampling have no task controller.
                 self.managing = self.busy = False
@@ -1399,6 +1448,8 @@ def main():
 
     sys.excepthook = err
     win = Window(store.History())
+    if win.configured and not live.routes.PROFILE:
+        threading.Thread(target=win.sync_site, daemon=True).start()
     if getattr(sys, "frozen", False):
         win.start_updates()
 

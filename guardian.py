@@ -156,7 +156,7 @@ def run(args):
             gen,result = inbox.get()
             if gen == generation:
                 misses = 0 if result else min(4,misses+1)
-                network = "在线" if result else "重连中"
+                network = live.routes.channel() if result else "重连中"
                 next_send = now + min(45,3*2**misses)
                 cmd = result.get("command") if result else None
                 if cmd and current and cmd.get("session")==current["payload"]["session"]:

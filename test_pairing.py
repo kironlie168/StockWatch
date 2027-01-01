@@ -23,7 +23,7 @@ class PairTests(unittest.TestCase):
         (self.old / "server.txt").write_text(self.host)
         (self.old / "i7.crt").write_bytes(self.pem)
         (self.old / "data" / self.name).write_bytes(b"ciphertext")
-        for mock in (patch.object(store, "ROOT", self.base),
+        for mock in (patch.object(pairing.routes, "PROFILE", {}), patch.object(store, "ROOT", self.base),
                      patch.object(store, "DATA", self.base / "data"),
                      patch.object(pairing, "legacy_dirs", return_value=[self.old])):
             mock.start()

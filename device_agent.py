@@ -327,7 +327,7 @@ class Agent:
             self.pending = False
             if session == self.session:
                 self.failures = 0 if result else min(4,self.failures+1)
-                w.remote.setText("设备中心 · 在线" if result else "设备中心 · 重连中")
+                w.remote.setText("设备中心 · " + (live.routes.channel() if result else "重连中"))
                 self.next = time.monotonic() + (min(45,3*2**self.failures) if not result else 3)
                 cmd = result.get("command") if result else None
                 if (cmd and cmd.get("id") != (self.ack or {}).get("id")

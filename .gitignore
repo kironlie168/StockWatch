@@ -26,6 +26,8 @@
 !/test_preferences.py
 !/StockWatchLan.cjs
 !/pairing.py
+!/routes.py
+!/test_routes.py
 !/test_pairing.py
 !/test_batch_selection.py
 !/updater.py

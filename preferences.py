@@ -90,7 +90,7 @@ def configure(host, cert):
     return pairing.reuse(host, pem)
 
 
-def discover(parent, address, finish):
+def discover(parent, address, finish, site=None):
     """All socket operations run off the GUI thread. Only the GUI can approve a new pin."""
     results = queue.Queue()
     timer = QTimer(parent)
@@ -107,8 +107,8 @@ def discover(parent, address, finish):
         timer.start()
 
     def read(host):
-        pem = pairing.fetch(host)
-        return host, pem, pairing.match(host, pem)
+        pem = pairing.fetch(host, site)
+        return host, pem, pairing.match(host, pem) or site is not None
 
     def check():
         try:
@@ -236,7 +236,7 @@ class Preferences(QDialog):
         field("recycle", "每个页签处理数量", unit=" 件")
         field("sample", "运营池抽样数量", unit=" 件")
 
-        form = section("设备连接", "同一局域网可自动发现星桥设备中心。首次连接请核对指纹。收不到广播时，填写 IP 后点击获取证书。")
+        form = section("设备连接", "局域网优先，已配对电脑自动同步备用通道。异地新电脑可导入管理员提供的连接配置。")
         self.host = QLineEdit()
         self.host.setPlaceholderText("服务器 IPv4 地址")
         try:
@@ -246,12 +246,16 @@ class Preferences(QDialog):
         self.original = self.host.text()
         row = QHBoxLayout()
         row.addWidget(self.host)
+        self.pending_site = None
+        self.site_button = QPushButton("导入连接配置")
+        self.site_button.clicked.connect(self.import_site)
         self.search = QPushButton("自动发现")
         self.fetch = QPushButton("获取证书")
         self.search.clicked.connect(lambda: self.find(None))
         self.fetch.clicked.connect(lambda: self.find(self.host.text()))
         row.addWidget(self.search)
         row.addWidget(self.fetch)
+        row.addWidget(self.site_button)
         form.addRow("服务器", row)
         self.cert = store.ROOT / "i7.crt"
         self.cert_changed = False
@@ -275,7 +279,7 @@ class Preferences(QDialog):
                 except (OSError, ValueError):
                     self.error.setText("请使用 PEM 格式的服务器公开证书")
                     return
-                self.pending = None
+                self.pending = self.pending_site = None
                 self.pin.setText(pin)
                 self.cert = Path(file)
                 self.cert_changed = True
@@ -333,34 +337,51 @@ class Preferences(QDialog):
         actions.addWidget(save)
         self.tabs.setCurrentIndex(page)
 
-    def find(self, host):
+    def import_site(self):
+        file, _ = QFileDialog.getOpenFileName(self, "导入管理员提供的配置", "", "星桥配置 (*.json)")
+        if not file:
+            return
+        try:
+            site = pairing.routes.read_profile(Path(file))
+            if connected():
+                pairing.routes.confirm(site)
+        except (ValueError, OSError) as exc:
+            self.error.setText("配置无效 · " + str(exc)[:100])
+            return
+        if QMessageBox.question(self, "确认设备中心",
+                f"仅导入管理员提供的配置。请核对服务器 {site['lan']} 和证书指纹\n{site['pin'][:32]}\n{site['pin'][32:]}",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.find(site["lan"], site)
+
+    def find(self, host, site=None):
         if self.searching:
             return
         self.searching = True
-        self.pending = None
+        self.pending = self.pending_site = None
         self.cert_changed = False
         self.pin.clear()
         self.certname.setText("等待核验")
-        for widget in (self.host, self.pick, self.save, self.search, self.fetch):
+        for widget in (self.host, self.pick, self.save, self.search, self.fetch, self.site_button):
             widget.setEnabled(False)
-        self.error.setText("正在查找 CD 并校验证书，请稍候…")
+        self.error.setText("正在查找设备中心并校验证书，请稍候…")
 
         def finish(result, message):
             if not self.isVisible():
                 return
             self.searching = False
-            for widget in (self.host, self.pick, self.save, self.search, self.fetch):
+            for widget in (self.host, self.pick, self.save, self.search, self.fetch, self.site_button):
                 widget.setEnabled(True)
             self.error.setText(message)
             self.certname.setText("未更改")
             if result:
+                self.pending_site = site
                 self.pending = result
                 address, pem = result
                 self.host.setText(address)
                 self.pin.setText(pairing.formatted(pem))
                 self.certname.setText("已获取 · 保存后生效")
                 self.cert_changed = True
-        self.discovery = discover(self, host, finish)
+        self.discovery = discover(self, host, finish, site)
 
     def reject(self):
         if self.searching:
@@ -387,6 +408,8 @@ class Preferences(QDialog):
                         return
                     cert = self.cert
                 self.imported = configure(self.host.text(), cert)
+                if self.pending_site:
+                    pairing.routes.save(self.pending_site)
             if self.startup.isChecked() != self.autostart():
                 self.autostart(self.startup.isChecked())
             save_settings(self.parent().settings, self.result_cfg)
