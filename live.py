@@ -194,10 +194,10 @@ class Client:
         self.device = hashlib.sha256(self.secret.encode()).hexdigest()
 
     def call(self, op, body):
-        if op not in ("claim", "report", "heartbeat"):
+        if op not in ("claim", "report", "heartbeat", "pair"):
             raise ValueError("接口错误")
         req = urllib.request.Request(
-            (self.center + "/api/robot/heartbeat" if op == "heartbeat" else
+            (self.center + "/api/robot/" + op if op in ("heartbeat","pair") else
              self.server + "/api/robot/" + ("attributes/" if body.get("purpose") == enrichment.PURPOSE else "") + op + "?shop=" + self.shop),
             json.dumps(body).encode(),
             {
@@ -222,7 +222,7 @@ class Client:
                     raise Pairing(
                         "配对码 "
                         + self.device[:8].upper()
-                        + " · 请在 I7 局域网盘点电脑中核对并允许"
+                        + " · 请在星桥设备中心 → 设备配对中核对并允许"
                     ) from None
                 if e.code == 409:
                     reason = json.loads(e.read(4096)).get("error", "任务冲突")
@@ -232,6 +232,15 @@ class Client:
                 if e.code >= 500:
                     raise OSError("服务 HTTP " + str(e.code)) from None
                 raise RuntimeError("服务 HTTP " + str(e.code)) from None
+
+    def check_pairing(self):
+        result = self.call("pair", {"worker": NAME})
+        code = self.device[:8].upper()
+        if result.get("code") != code or type(result.get("paired")) is not bool:
+            raise ValueError("设备中心响应无效，请核对服务器")
+        if not result["paired"]:
+            raise Pairing(f"配对码 {code} · 请在星桥设备中心 → 设备配对中允许，申请 10 分钟有效。允许后再检查一次。")
+        return code
 
     def probe(self):
         data = self.call("claim", dict(worker=NAME, probe=True))

@@ -1,4 +1,4 @@
-"""Discover only local CD announcements. A beacon never establishes trust."""
+"""Discover only local AtlasRelay announcements. A beacon never establishes trust."""
 import hashlib
 import re
 import socket
@@ -10,7 +10,7 @@ from pathlib import Path
 import psutil
 import store
 
-BEACON = b"StockWatch/CD/1"
+BEACON = b"AtlasRelay/Center/1"
 LAN = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
@@ -28,7 +28,7 @@ def listen(timeout=5.0):
     found = set()
     deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("", 18794))
+        sock.bind(("", 18795))
         while time.monotonic() < deadline:
             sock.settimeout(max(.01, deadline - time.monotonic()))
             try:
@@ -55,7 +55,7 @@ def formatted(pem):
 
 
 def peer(host, context):
-    with socket.create_connection((host, 8794), timeout=3) as raw:
+    with socket.create_connection((host, 8795), timeout=3) as raw:
         with context.wrap_socket(raw, server_hostname=host) as conn:
             return conn.getpeercert(binary_form=True)
 

@@ -157,9 +157,48 @@ class Device(unittest.TestCase):
                 store,"server_host",return_value="192.0.2.1"), patch.object(store,"server_context"), patch.object(
                 desk.live,"protect",side_effect=lambda v,*args:v), patch.object(urllib.request,"build_opener") as opener:
             client = desk.live.Client("CD1")
-            for op, port in [("heartbeat",8795),("claim",8794),("report",8794)]:
+            for op, port in [("pair",8795),("heartbeat",8795),("claim",8794),("report",8794)]:
                 opener.return_value.open.return_value=io.BytesIO(b'{"ok":true}')
                 client.call(op,{})
                 req=opener.return_value.open.call_args.args[0]
                 self.assertEqual(req.host, f"192.0.2.1:{port}")
                 self.assertEqual(req.selector.split("?")[0],"/api/robot/"+op)
+
+    def test_probe_without_task(self):
+        import time
+        app = desk.QApplication.instance() or desk.QApplication([])
+        with tempfile.TemporaryDirectory() as folder, patch.object(desk, "DATA", Path(folder)), patch.object(
+                desk.preferences, "connected", return_value=True), patch.object(desk.live, "Client") as client, patch.object(
+                desk.live.enrichment, "Queue") as attributes:
+            w = desk.Window(store.History(":memory:"))
+            client.return_value.device = "1234567890"
+            client.return_value.check_pairing.return_value = "12345678"
+            def check(mode, expected):
+                w.mode.setCurrentIndex(mode)
+                w.probe()
+                deadline = time.monotonic() + 3
+                while w.busy and time.monotonic() < deadline:
+                    time.sleep(.01)
+                    w.tick()
+                self.assertFalse(w.busy)
+                self.assertTrue(w.startbtn.isEnabled())
+                self.assertIn(expected, w.status.text())
+                self.assertFalse(w.active)
+            check(2, "12345678")
+            self.assertIsNone(w.j)
+            j = desk.live.create(w.db, "CD1", dict(w.cfg, slots=2, rpm=15))
+            w.reload(j)
+            check(3, "星桥设备中心已配对")
+            attributes.assert_not_called()
+            client.return_value.probe.assert_not_called()
+            self.assertFalse(w.agent.locked)
+            client.return_value.check_pairing.side_effect = desk.live.Pairing("配对码 12345678")
+            check(2, "配对码 12345678")
+            self.assertFalse(w.agent.locked)
+            w.agent.locked = True
+            w.stream.put(("utility_end", "环境检查结束"))
+            w.tick()
+            self.assertTrue(w.agent.locked)
+            self.assertEqual(w.j, j)
+            client.return_value.call.assert_not_called()
+            w.close()

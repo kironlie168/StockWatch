@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.3.0"
+VERSION = "4.3.1"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -606,8 +606,8 @@ class Window(QMainWindow):
 
     def connection_state(self):
         self.configured = preferences.connected()
-        self.connection.setText("CD 已配置  ›" if self.configured else "配置 CD 连接  ›")
-        self.connection.setToolTip("仅检查本机配置。点击检查配对可验证服务器授权。")
+        self.connection.setText("连接已配置  ›" if self.configured else "配置设备连接  ›")
+        self.connection.setToolTip("点击检查配对可向设备中心申请或核验授权。")
 
     def restore(self):
         if self.isMinimized():
@@ -925,7 +925,7 @@ class Window(QMainWindow):
                 with (DATA / "chrome-check.log").open("a", encoding="utf8") as f:
                     print(now(), msg, file=f)
             finally:
-                self.stream.put(("end", msg))
+                self.stream.put(("utility_end", msg))
 
         self.thread = threading.Thread(target=work)
         self.thread.start()
@@ -939,17 +939,13 @@ class Window(QMainWindow):
         self.buttons()
         self.status.setText("验证设备 · 不领取任务")
 
-        attributes = self.mode.currentIndex() == 3
         def verify():
             try:
-                c = live.Client(shop)
-                if attributes:
-                    c = live.enrichment.Queue(c)
-                m = c.probe()
-                msg = f"{shop} 补属性接口已配对" if attributes else f"{shop} 已配对 · {live.NAME} · {c.device[:8].upper()} · 配送 {m['deliveryDays']} 天"
+                code = live.Client(shop).check_pairing()
+                msg = f"星桥设备中心已配对 · {live.NAME} · {code} · 盘点和补属性共用"
             except Exception as exc:
                 msg = runner.short(exc)
-            self.stream.put(("end", msg))
+            self.stream.put(("utility_end", msg))
 
         threading.Thread(target=verify, daemon=True).start()
 
@@ -1010,7 +1006,7 @@ class Window(QMainWindow):
             try:
                 self.stream.put(("snapshot", (name, store.snapshot(name, count))))
             except Exception as e:
-                self.stream.put(("end", "取样失败 · " + runner.short(e)))
+                self.stream.put(("utility_end", "取样失败 · " + runner.short(e)))
 
         threading.Thread(target=read, daemon=True).start()
 
@@ -1282,6 +1278,13 @@ class Window(QMainWindow):
             elif k == "status":
                 if not self.ctl.stop.is_set() and not self.ctl.pause.is_set():
                     self.status.setText(v)
+            elif k == "utility_end":
+                # Pairing, Chrome checks and sampling have no task controller.
+                self.managing = self.busy = False
+                self.buttons()
+                self.status.setText(v)
+                if not self.isVisible() and self.tray.isVisible():
+                    self.tray.showMessage("星桥 AtlasRelay", v)
             elif k == "end":
                 if self.agent.buf is not None:
                     self.agent.buf[0] = 0

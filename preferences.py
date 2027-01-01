@@ -119,7 +119,7 @@ def discover(parent, address, finish):
         if isinstance(result, list):
             host = result[0]
             if len(result) > 1:
-                host, ok = QInputDialog.getItem(parent, "发现多台服务器", "选择 CD 服务器", result, 0, False)
+                host, ok = QInputDialog.getItem(parent, "发现多台服务器", "选择星桥设备中心", result, 0, False)
                 if not ok:
                     finish(None, "已取消选择")
                     timer.deleteLater()
@@ -134,7 +134,7 @@ def discover(parent, address, finish):
         if not known:
             msg = QMessageBox(parent)
             msg.setWindowTitle("首次连接 · 核对服务器指纹")
-            msg.setText(f"CD 服务器   {host}:8794\n\nSHA256\n{pairing.formatted(pem)}")
+            msg.setText(f"星桥设备中心   {host}:8795\n\nSHA256\n{pairing.formatted(pem)}")
             msg.setInformativeText("请与管理员提供的指纹逐组核对。完全一致才可继续。取消不会发送配对凭据。")
             accept = msg.addButton("指纹一致，信任此服务器", QMessageBox.AcceptRole)
             cancel = msg.addButton("取消", QMessageBox.RejectRole)
@@ -236,7 +236,7 @@ class Preferences(QDialog):
         field("recycle", "每个页签处理数量", unit=" 件")
         field("sample", "运营池抽样数量", unit=" 件")
 
-        form = section("CD 连接", "同一局域网可自动发现 CD。首次连接请核对指纹。收不到广播时，填写 IP 后点击获取证书。")
+        form = section("设备连接", "同一局域网可自动发现星桥设备中心。首次连接请核对指纹。收不到广播时，填写 IP 后点击获取证书。")
         self.host = QLineEdit()
         self.host.setPlaceholderText("服务器 IPv4 地址")
         try:

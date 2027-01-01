@@ -72,3 +72,16 @@ class PairTests(unittest.TestCase):
             verifier.assert_called_once_with(self.pem)
         with self.assertRaises(ValueError):
             pairing.fetch("203.0.113.1")
+
+    def test_center_only_pairing(self):
+        c = live.Client.__new__(live.Client)
+        c.device = "abcd1234" + "0"*56
+        c.call = MagicMock(return_value=dict(code="ABCD1234",paired=False))
+        with self.assertRaisesRegex(live.Pairing,"ABCD1234"):
+            c.check_pairing()
+        c.call.assert_called_once_with("pair", {"worker": live.NAME})
+        c.call.return_value["paired"] = True
+        self.assertEqual(c.check_pairing(), "ABCD1234")
+        c.call.return_value["code"] = "wrong"
+        with self.assertRaises(ValueError):
+            c.check_pairing()
