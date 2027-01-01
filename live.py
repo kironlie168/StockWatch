@@ -2,7 +2,7 @@
 
 import asyncio, hashlib, json, os, re, secrets, socket, ssl, time, urllib.request, urllib.error
 from pathlib import Path
-import lab, runner, store, routes
+import lab, runner, store, routes, worten
 
 NAME = "Python-" + socket.gethostname()[:20] + "-FR"
 PRESETS = {"稳速": 10, "标准": 15, "快速": 18, "高速": 22}
@@ -175,7 +175,7 @@ import enrichment
 
 class Client:
     def __init__(self, shop):
-        if shop not in ("CD1", "CD2"):
+        if shop not in ("CD1", "CD2", "WT3"):
             raise ValueError("请选择店铺")
         self.shop = shop
         folder = store.DATA
@@ -200,10 +200,12 @@ class Client:
         self.device = hashlib.sha256(self.secret.encode()).hexdigest()
 
     def call(self, op, body):
-        if op not in ("claim", "report", "heartbeat", "pair", "site"):
+        if (op in ("claim","report") and self.shop=="WT3") or (op=="worten" and self.shop!="WT3"):
+            raise ValueError("任务平台不匹配")
+        if op not in ("claim", "report", "heartbeat", "pair", "site", "worten"):
             raise ValueError("接口错误")
         req = urllib.request.Request(
-            (self.center + "/api/robot/" + op if op in ("heartbeat","pair","site") else
+            (self.center + "/api/robot/" + op if op in ("heartbeat","pair","site","worten") else
              self.server + "/api/robot/" + ("attributes/" if body.get("purpose") == enrichment.PURPOSE else "") + op + "?shop=" + self.shop),
             json.dumps(body).encode(),
             {
@@ -218,7 +220,7 @@ class Client:
             routes.Handler(context=self.ctx),
         )
         try:
-            with opener.open(req, timeout=5 if op == "heartbeat" else 15) as res:
+            with opener.open(req, timeout=5 if op == "heartbeat" else 40 if op=="worten" else 15) as res:
                 result = json.load(res)
             if not isinstance(result, dict):
                 raise ValueError("服务响应异常")
@@ -280,6 +282,8 @@ def validate(t):
 
 
 async def report(client, t, r, deadline, on_retry=None):
+    if isinstance(client, worten.Queue):
+        return await client.report(t,r,deadline,on_retry)
     if r.get("asin") != t["asin"] or r.get("result") not in (
         "ok",
         "empty",
@@ -342,7 +346,7 @@ async def report(client, t, r, deadline, on_retry=None):
 
 
 def create(db, shop, cfg, limit=0):
-    if shop not in ("CD1", "CD2") or not 0 <= limit <= 10000:
+    if shop not in ("CD1", "CD2", "WT3") or not 0 <= limit <= 10000:
         raise ValueError("参数错误")
     cfg = dict(cfg, light=False, live=True, shop=shop, limit=limit)
     with db.conn as c:
@@ -355,7 +359,8 @@ def create(db, shop, cfg, limit=0):
 async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     cfg = db.config(j)
     attributes = bool(cfg.get("attributes"))
-    if attributes != isinstance(client, enrichment.Queue):
+    wt = isinstance(client, worten.Queue)
+    if attributes != (client.attributes if wt else isinstance(client, enrichment.Queue)):
         raise ValueError("任务类型与队列不匹配")
     gate = asyncio.Lock()
     # None means the new tab has not yet passed the first page guard.
@@ -413,6 +418,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             readers[i] = opened
             pace.notify()
         try:
+            if wt:
+                return await client.read(page,asin,days,on_ready=ready)
             if attributes and read is lab.one:
                 return await read(page, asin, days, True, on_ready=ready, attributes=True)
             if read is lab.one:
@@ -561,14 +568,14 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             waiting = False
                             empty_polls = 0
                         if not (isinstance(exc, Busy) or connection_failed(exc)):
-                            stop("领取结果不明，已停止领取，等待 CD 回收可能已派发的任务 · " + runner.short(exc))
+                            stop("领取结果不明，已停止领取，等待业务系统回收可能已派发的任务 · " + runner.short(exc))
                             return
                         claim_failures += 1
                         outstanding.discard(i)
                         if claim_failures > 3:
-                            stop("CD 领取重试 3 次仍未成功，已停止领取")
+                            stop("领取重试 3 次仍未成功，已停止领取")
                             return
-                        backoff(f"CD 忙或连接未建立 · 领取重试 {claim_failures}/3")
+                        backoff(f"服务忙或连接未建立 · 领取重试 {claim_failures}/3")
                         continue
                     claim_failures = 0
                     stages["claim"] = time.monotonic() - started
@@ -584,6 +591,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             reason, delay = "店铺限单", PAUSED_DELAY
                         else:
                             delay = IDLE_DELAYS[min(empty_polls, len(IDLE_DELAYS)-1)]
+                            if wt and type(ans.get("retryAfterSec")) is int:
+                                delay = max(delay,min(65,ans["retryAfterSec"]))
                             empty_polls += 1
                             reason = "队列空闲"
                         if not waiting:
@@ -595,7 +604,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         pace.next = max(pace.next, time.monotonic() + delay)
                         emit("standby", (reason, pace.next))
                         continue
-                    if attributes:
+                    if wt:
+                        pass  # Separate WT3 task and lease validation in worten.Queue
+                    elif attributes:
                         enrichment.validate(t, client.shop)
                         t = dict(t, seconds=300)
                     else:
@@ -702,9 +713,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     issue = lab.classify_page_error(exc)
                     reason = runner.short(issue)
                     if await lost_browser(exc):
-                        reason = "Chrome 断开，未完成读取，交由 CD 安排重试"
+                        reason = "Chrome 断开，未完成读取，交由业务系统安排重试"
                     elif isinstance(issue, (lab.ItemIssue, lab.TransportFailure)):
-                        log(f"{a} · {reason} · 按读取异常回传，交由 CD 安排重试")
+                        log(f"{a} · {reason} · 按读取异常回传，交由业务系统安排重试")
                     elif (
                         isinstance(exc, lab.Halt)
                         and getattr(ctl, "interactive", False)
@@ -767,7 +778,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 finished = time.monotonic()
                 stages["report"] = finished - report_start
                 stages["total"] = finished - started
-                r = {k: v for k, v in r.items() if k not in ("lease", "id")}
+                r = {k: v for k, v in r.items() if k not in ("lease", "id", "_detail", "_trace")}
                 r.update(
                     stages={k: round(v, 3) for k, v in stages.items()},
                     slot=i + 1,
@@ -841,7 +852,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             emit("cooldown", None)
             if ctl.stop.is_set():
                 break
-            emit("status", f"正在恢复 Chrome {attempts}/3 · 检查 CD 连接和邮编")
+            emit("status", f"正在恢复 Chrome {attempts}/3 · 检查业务连接和地区")
             try:
                 ctx = await restart()
                 if ctl.stop.is_set():
@@ -856,7 +867,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     break
                 log(f"恢复失败 {attempts}/3 · " + runner.short(exc))
                 continue
-            log("Chrome 已恢复 · CD 核验通过 · 邮编 93120 · 继续原批次")
+            log("Chrome 已恢复 · 业务连接和地区核验通过 · 继续原批次")
             emit("status", "Chrome 已恢复 · 等待领取")
             break
         if ctl.stop.is_set():
@@ -877,7 +888,10 @@ async def execute(j, ctl, emit, path=None):
         ):
             raise ValueError(f"正式盘点上限 6 路、{MAX_RPM} 件/分")
         client = Client(cfg["shop"])
-        if cfg.get("attributes"):
+        wt = cfg["shop"]=="WT3"
+        if wt:
+            client = worten.Queue(client, bool(cfg.get("attributes")))
+        elif cfg.get("attributes"):
             client = enrichment.Queue(client)
         for attempt in range(4):
             if ctl.stop.is_set():
@@ -889,7 +903,7 @@ async def execute(j, ctl, emit, path=None):
                 if attempt == 3 or not retryable(exc):
                     raise
                 delay = BACKOFF[attempt]
-                notice = f"CD 连接检查失败 · {delay} 秒后重试 {attempt+1}/3"
+                notice = f"业务连接检查失败 · {delay} 秒后重试 {attempt+1}/3"
                 db.log(j, notice)
                 emit("status", notice)
                 if await asyncio.to_thread(ctl.stop.wait, delay):
@@ -914,17 +928,22 @@ async def execute(j, ctl, emit, path=None):
                 if ctl.stop.is_set():
                     return None
                 first = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                postal = await asyncio.wait_for(lab.locate(first), 70)
+                postal = await asyncio.wait_for(worten.locate(first) if wt else lab.locate(first), 70)
                 await first.goto("about:blank")
-                emit("log", f"盘点 Chrome · 邮编{postal} 93120 · 卖家精灵{lab.seller_status()} · {NAME}")
+                region = "Amazon.es · Portugal" if wt else "Amazon.fr · 93120"
+                emit("log", f"盘点 Chrome · {region} {postal} · 卖家精灵{lab.seller_status()} · {NAME}")
                 return ctx
 
             try:
                 await open_session(recheck=False)
                 msg = await pump(db, j, ctl, emit, ctx, client, restart=open_session)
             finally:
-                if ctx is not None and ctx.browser.is_connected():
-                    await ctx.close()
+                try:
+                    if wt:
+                        await asyncio.to_thread(client.finish)
+                finally:
+                    if ctx is not None and ctx.browser.is_connected():
+                        await ctx.close()
     except Exception as e:
         msg = "未继续领取 · " + runner.short(e)
     finally:

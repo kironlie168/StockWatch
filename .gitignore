@@ -27,6 +27,10 @@
 !/StockWatchLan.cjs
 !/pairing.py
 !/routes.py
+!/es_wcheck.py
+!/es_wattr.py
+!/worten.py
+!/test_worten.py
 !/test_routes.py
 !/test_pairing.py
 !/test_batch_selection.py

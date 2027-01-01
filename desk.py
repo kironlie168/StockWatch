@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.4.1"
+VERSION = "4.5.0"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -279,7 +279,8 @@ class Window(QMainWindow):
         mark = label(l, "")
         mark.setPixmap(icon().pixmap(30, 30))
         label(l, "星桥 AtlasRelay", "brand")
-        label(l, "Amazon.fr   /   93120", "muted").setToolTip("亚马逊盘点  v" + VERSION)
+        self.region = label(l, "Amazon.fr   /   93120", "muted")
+        self.region.setToolTip("亚马逊盘点  v" + VERSION)
         self.badge = label(l, "本地测试 · 不回传", "badge")
         l.addStretch()
         self.hw = label(l, "", "muted")
@@ -353,7 +354,7 @@ class Window(QMainWindow):
                 btn(l, "填入示例", lambda: self.text.setPlainText(lab.SAMPLE))
                 btn(l, "清空", self.text.clear)
             elif i == 2:
-                self.live_shop = combo(["CD1", "CD2"])
+                self.live_shop = combo(["CD1", "CD2", "WT3"])
                 l.addWidget(self.live_shop)
                 self.live_slots = spin(1, 6, self.cfg["channels"])
                 self.gear = combo([f"{name} · {rpm}" for name, rpm in live.PRESETS.items()] + ["自定义"])
@@ -394,6 +395,7 @@ class Window(QMainWindow):
                 )
                 l.addStretch()
         self.mode.currentIndexChanged.connect(self.mode_changed)
+        self.live_shop.currentTextChanged.connect(self.region_changed)
         l = line(v)
         label(l, "批次")
         self.jobs = QComboBox()
@@ -677,6 +679,12 @@ class Window(QMainWindow):
         if not self.active and hasattr(self, "slotsview"):
             self.slotsview.setRowCount(self.live_slots.value() if self.mode.currentIndex() >= 2 else self.cfg["slots"])
 
+    def region_changed(self):
+        wt = self.mode.currentIndex() >= 2 and self.live_shop.currentText()=="WT3"
+        self.region.setText("Amazon.es   /   Portugal" if wt else "Amazon.fr   /   93120")
+        self.badge.setText(("正式队列 · 回传 Worten" if wt else "正式队列 · 回传 CD")
+                           if self.mode.currentIndex()>=2 else "本地测试 · 不回传")
+
     def mode_changed(self):
         i = self.mode.currentIndex()
         self.stack.setCurrentIndex(min(i, 2))
@@ -704,9 +712,9 @@ class Window(QMainWindow):
                 "粘贴 ASIN 或导入 TXT、CSV、XLSX，重复商品会自动合并。测试结果只保存在本机。",
                 "先读取运营池快照，确认样本后再访问商品页。不会领取正式任务。",
                 "先点击一键配对。正式盘点与影刀共用队列，回传可能触发调价、补货、清零或下架。",
-                "只领取本店补属性任务。回传会更新图文和供货信息，CD 可能淘汰新品、清零或下架。",
+                "只领取本店补属性任务。回传会更新图文和供货信息，业务系统可能淘汰新品、清零或下架。",
             ][i])
-        self.badge.setText("正式队列 · 回传 CD" if i >= 2 else "本地测试 · 不回传")
+        self.region_changed()
         self.startbtn.setToolTip("Chrome 断开后最多自动恢复 3 次。如需结束盘点，请点「停止」。" if i >= 2 else "")
         if i >= 2:
             self.startbtn.setText("启动补属性" if i == 3 else "启动正式盘点")
@@ -810,7 +818,7 @@ class Window(QMainWindow):
                 )
         for tableview in self.views:
             tableview.horizontalHeaderItem(6).setText(
-                "CD 回传" if self.parameters.get("live") else "对照"
+                "平台回传" if self.parameters.get("live") else "对照"
             )
         self.tabs.setTabEnabled(3, not self.parameters.get("live"))
         self.tabs.setTabEnabled(5, bool(self.parameters.get("live")))
@@ -863,7 +871,7 @@ class Window(QMainWindow):
             "pace": "含限速、保护、待机和空页准备",
             "guardWait": "调度到点时仍需等待前页检查的时间",
             "prepare": "在等待期间创建空白页，不访问商品",
-            "claim": "含 CD 网络与服务处理",
+            "claim": "含平台网络与服务处理",
             "tab": "已提前准备好时接近零",
             "guard": "从开始访问到通过初检或中断",
             "overlap": "仅统计提前放行的页面，包含等待文档解析和再次检查的时间",
@@ -914,7 +922,8 @@ class Window(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("盘点环境")
         layout = QVBoxLayout(dlg)
-        label(layout, "独立 Chrome  ·  Amazon.fr  ·  93120", "brand")
+        wt = self.mode.currentIndex() >= 2 and self.live_shop.currentText()=="WT3"
+        label(layout, "独立 Chrome  ·  " + self.region.text(), "brand")
         label(layout, "卖家精灵  ·  " + lab.seller_status(), "badge")
         label(layout, "独立保存配送地区和扩展。请勿在盘点环境中登录个人账号。")
         label(layout, "检查地区只访问首页。安装扩展需在 Chrome 中确认，完成后关闭浏览器。")
@@ -933,7 +942,7 @@ class Window(QMainWindow):
 
         def work():
             try:
-                msg = asyncio.run(check_driver(True) if action == 5 else lab.manage_environment(action))
+                msg = asyncio.run(check_driver(True) if action == 5 else lab.manage_environment(action,wt))
             except Exception as exc:
                 msg = "环境检查未完成 · " + runner.short(exc)
             msg += " · 卖家精灵" + lab.seller_status()
@@ -1006,8 +1015,8 @@ class Window(QMainWindow):
                 QMessageBox.question(
                     self,
                     "确认补亚马逊属性" if attributes else "确认正式盘点",
-                    f"{shop} · {cfg['slots']} 路 · 上限 {cfg['rpm']} 件/分 · {qty}\n只领取补属性任务。CD 可能淘汰新品、清零或下架。" if attributes else
-                    f"{shop} · {cfg['slots']} 路 · {live.start_rate(cfg['rpm'])} 起步，上限 {cfg['rpm']} 件/分 · {qty}\n将领取真实任务并回传 CD，可能触发改价、补货、清零或下架。",
+                    f"{shop} · {cfg['slots']} 路 · 上限 {cfg['rpm']} 件/分 · {qty}\n只领取补属性任务。业务系统可能淘汰新品、清零或下架。" if attributes else
+                    f"{shop} · {cfg['slots']} 路 · {live.start_rate(cfg['rpm'])} 起步，上限 {cfg['rpm']} 件/分 · {qty}\n将领取真实任务并回传 {shop}，可能触发改价、补货、清零或下架。",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -1359,11 +1368,11 @@ class Window(QMainWindow):
                 self.status.setText(f"{why} · 全部通道暂缓领取 · 剩余 {left} 秒")
             else:
                 self.cooldown = None
-                self.status.setText("退避结束 · 等待 CD 派发任务")
+                self.status.setText("退避结束 · 等待平台派发任务")
         elif self.active and self.standby and not self.ctl.pause.is_set() and not self.ctl.stop.is_set():
             why, until = self.standby
             left = max(0, int(until - time.monotonic() + 0.999))
-            wait = f"{left} 秒后检查 CD" if left else "等待 CD 响应"
+            wait = f"{left} 秒后检查平台" if left else "等待平台响应"
             self.status.setText(f"{why} · {wait} · 领取到任务后自动继续")
         self.numbers()
 

@@ -310,7 +310,8 @@ async def launch(pw, light=False, *, persistent=False, profile=None):
 from threading import Event
 
 
-async def manage_environment(action):
+async def manage_environment(action, wt=False):
+    import worten
     tmp = ROOT / "runtime"
     tmp.mkdir(exist_ok=True)
     os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
@@ -319,10 +320,12 @@ async def manage_environment(action):
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             if action == 1:
+                if wt:
+                    return "Portugal " + await asyncio.wait_for(worten.locate(page),70)
                 result = await asyncio.wait_for(locate(page), 70)
                 await page.goto("about:blank")
                 return f"邮编{result} {ZIP}"
-            url = {2: SELLER_STORE, 3: "chrome://extensions/", 4: BASE + "/"}[action]
+            url = {2: SELLER_STORE, 3: "chrome://extensions/", 4: (worten.SITE if wt else BASE) + "/"}[action]
             await page.goto(url, wait_until="commit", timeout=30000)
             while ctx.browser.is_connected() and ctx.pages:
                 await asyncio.sleep(0.3)

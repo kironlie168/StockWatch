@@ -19,7 +19,7 @@ import store
 
 
 def validate_config(c):
-    if not isinstance(c, dict) or c.get("shop") not in ("CD1", "CD2"):
+    if not isinstance(c, dict) or c.get("shop") not in ("CD1", "CD2", "WT3"):
         raise ValueError("店铺无效")
     for k, low, high in (("slots", 1, 6), ("rpm", 1, 22), ("limit", 0, 10000)):
         if type(c.get(k)) is not int or not low <= c[k] <= high:
@@ -176,7 +176,7 @@ class Agent:
                     self.locked = False
                     result = self.apply(dict(session=self.session,action="start",config=resume["config"],job=0))
                     if result=="已执行":
-                        guardian.log("已重新启动持续盘点，重新核验 CD 和配送地区")
+                        guardian.log("已重新启动持续盘点，重新核验业务连接和配送地区")
                         return
             except Exception:
                 pass
@@ -213,7 +213,7 @@ class Agent:
             if enabled:
                 host = store.server_host()
                 if QMessageBox.question(self.w, "设备中心",
-                        f"允许 {host}:8795 的设备中心查看本机状态、配置、安装已签名的正式更新和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传 CD 并可能触发库存和价格变化。",
+                        f"允许 {host}:8795 的设备中心查看本机状态、配置、安装已签名的正式更新和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传所选平台 并可能触发库存和价格变化。",
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     self.w.remote.setChecked(False)
                     return
@@ -263,7 +263,7 @@ class Agent:
             detail += f" · 冷却 {left} 秒" if left else " · 可重新检查"
         return dict(updateCapable=bool(getattr(sys,"frozen",False)), canUpdate=self.eligible(),
                     canRestart=self.can_restart(), updating=bool(self.phase), latest=self.latest,
-                    updateNote=self.notice, profiles=profiles, presets=presets, parallelAttributes=True, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
+                    updateNote=self.notice, profiles=profiles, presets=presets, wortenCapable=True, parallelAttributes=True, attributesCapable=True, session=self.session, name=socket.gethostname(), version=self.version,
                     state=self.state(), job=w.j if active else 0, ack=self.ack,
                     config=config,
                     cpu=round(psutil.cpu_percent()), memory=round(psutil.virtual_memory().percent),

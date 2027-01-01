@@ -51,7 +51,7 @@ def read_settings(path):
         cfg["mode"] = raw["mode"]
     elif connected():
         cfg["mode"] = "正式盘点"
-    if raw.get("shop") in ("CD1", "CD2"):
+    if raw.get("shop") in ("CD1", "CD2", "WT3"):
         cfg["shop"] = raw["shop"]
     cfg["tray"] = raw.get("tray") is not False
     cfg["auto_update"] = raw.get("auto_update") is not False
@@ -192,7 +192,7 @@ class Preferences(QDialog):
             return box
 
         form = section("正式盘点", "各通道共用每分钟上限。设置在下次启动任务时生效。")
-        field("shop", "默认店铺", ["CD1", "CD2"])
+        field("shop", "默认店铺", ["CD1", "CD2", "WT3"])
         channels = field("channels", "并发通道", unit=" 路")
         def task_gear(attributes, slots):
             gear = QComboBox()
