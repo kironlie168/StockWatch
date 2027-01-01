@@ -178,6 +178,7 @@ class Client:
         folder.mkdir(parents=True, exist_ok=True)
         host = store.server_host()
         self.server = f"https://{host}:8794"
+        self.center = f"https://{host}:8795"
         self.ctx = store.server_context()
         path = folder / f"{host}.dpapi"
         if not path.exists():
@@ -196,7 +197,8 @@ class Client:
         if op not in ("claim", "report", "heartbeat"):
             raise ValueError("接口错误")
         req = urllib.request.Request(
-            self.server + "/api/robot/" + ("attributes/" if body.get("purpose") == enrichment.PURPOSE else "") + op + "?shop=" + self.shop,
+            (self.center + "/api/robot/heartbeat" if op == "heartbeat" else
+             self.server + "/api/robot/" + ("attributes/" if body.get("purpose") == enrichment.PURPOSE else "") + op + "?shop=" + self.shop),
             json.dumps(body).encode(),
             {
                 "Authorization": "Bearer " + self.secret,

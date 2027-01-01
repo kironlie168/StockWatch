@@ -95,7 +95,7 @@ def recovery(last, safe, now):
 def heartbeat(host, payload, out, generation):
     try:
         client = live.Client("CD1")
-        if client.server == f"https://{host}:8794":
+        if client.center == f"https://{host}:8795":
             result = client.call("heartbeat", payload)
             out.put((generation, result))
             return

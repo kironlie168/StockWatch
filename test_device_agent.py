@@ -150,3 +150,16 @@ class Device(unittest.TestCase):
                     self.assertFalse(a.phase)
                 install.assert_called_once_with(None)
             w.close()
+
+    def test_independent_heartbeat(self):
+        import urllib.request, io
+        with tempfile.TemporaryDirectory() as folder, patch.object(store,"DATA",Path(folder)), patch.object(
+                store,"server_host",return_value="192.0.2.1"), patch.object(store,"server_context"), patch.object(
+                desk.live,"protect",side_effect=lambda v,*args:v), patch.object(urllib.request,"build_opener") as opener:
+            client = desk.live.Client("CD1")
+            for op, port in [("heartbeat",8795),("claim",8794),("report",8794)]:
+                opener.return_value.open.return_value=io.BytesIO(b'{"ok":true}')
+                client.call(op,{})
+                req=opener.return_value.open.call_args.args[0]
+                self.assertEqual(req.host, f"192.0.2.1:{port}")
+                self.assertEqual(req.selector.split("?")[0],"/api/robot/"+op)

@@ -143,7 +143,7 @@ class Agent:
             w.remote.setChecked(bool(self.host) and self.host == store.server_host())
         except (ValueError, OSError):
             pass
-        w.remote.setToolTip("允许已配对的 CD 服务器查看本机状态、配置和启停正式盘点及补属性")
+        w.remote.setToolTip("允许已配对的星桥设备中心查看本机状态、配置和启停正式盘点及补属性")
         w.remote.clicked.connect(self.toggle)
         self.timer = QTimer(w)
         self.timer.timeout.connect(self.exchange if name else self.poll)
@@ -213,7 +213,7 @@ class Agent:
             if enabled:
                 host = store.server_host()
                 if QMessageBox.question(self.w, "设备中心",
-                        f"允许 {host} 的设备中心查看本机状态、配置、安装已签名的正式更新和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传 CD 并可能触发库存和价格变化。",
+                        f"允许 {host}:8795 的设备中心查看本机状态、配置、安装已签名的正式更新和远程启停正式盘点及补亚马逊属性？补属性可能触发新品淘汰、清零或下架。正式盘点会回传 CD 并可能触发库存和价格变化。",
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     self.w.remote.setChecked(False)
                     return
@@ -348,7 +348,7 @@ class Agent:
             sent = time.monotonic()
             try:
                 client = live.Client("CD1")
-                if client.server == f"https://{host}:8794":
+                if client.center == f"https://{host}:8795":
                     result = client.call("heartbeat", payload)
             except Exception:
                 pass
