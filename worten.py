@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 import re
 import secrets
+import ssl
 import time
 from urllib.parse import urlsplit
 import es_wattr
@@ -196,11 +197,21 @@ class Queue:
         self.uncertain = False
         return response
 
+    def reconcile(self):
+        if self.pending:
+            raise ValueError("仍有未确认回执，不能释放当前任务")
+        count = self.finish()
+        self.run = secrets.token_hex(10)
+        return count
+
     def finish(self):
         if self.pending or self.uncertain:
             result = self.request("release")
-            if type(result.get("released")) is not int:
+            if type(result.get("released")) is not int or result["released"] < 0:
                 raise ValueError("Worten 未完成任务释放未确认")
+            self.uncertain = False
+            return result["released"]
+        return 0
 
     async def read(self, page, asin, days, detail=True, *, on_ready=None):
         try:
@@ -269,7 +280,7 @@ class Queue:
                 return "保护中，任务结束时退回"
             detail = {"note":"页面打不开（网络或超时）"}
         item = self.rules.receipt(task,detail,trace) if self.attributes else self.rules.receipt(task,detail)
-        for delay in (0,2,4,8):
+        for delay in (0,2,4,8,15,30,60):
             if time.monotonic()+delay+40>=deadline:
                 raise TimeoutError("Worten 回传超时")
             if delay:
@@ -278,7 +289,7 @@ class Queue:
                 reply = await asyncio.to_thread(self.request,"report",item=item)
                 break
             except OSError as exc:
-                if delay==8 or isinstance(exc,PermissionError):
+                if delay==60 or isinstance(getattr(exc,"reason",exc),(PermissionError,ssl.SSLError)):
                     raise
                 if on_retry:
                     on_retry("Worten 回传失败，沿用原回执重试")

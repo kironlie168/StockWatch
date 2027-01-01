@@ -463,33 +463,71 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_no_replay_after_unknown_claim(self):
         from unittest.mock import Mock
         self.c.call = Mock(side_effect=TimeoutError("timeout"))
-        await self.run_live(None, 3)
-        self.assertEqual(self.c.call.call_count, 1)
-        self.assertTrue(self.ctl.stop.is_set())
+        def emit(k,v):
+            if k=="cooldown" and v:
+                self.assertGreater(v[1],time.monotonic()+148)
+                self.ctl.stop.set()
+        j=live.create(self.db,"CD1",dict(cfg,slots=2,rpm=18),3)
+        await asyncio.wait_for(live.pump(self.db,j,self.ctl,emit,Ctx(),self.c,None),2)
+        self.assertEqual(self.c.call.call_count,1)
 
     async def test_transient_claim_does_not_burst(self):
         call = self.c.call
-        count = 0
-        def flaky(op, body):
-            nonlocal count
-            if op == "claim":
-                count += 1
-                if count == 1:
-                    raise live.Busy("忙")
-            return call(op, body)
-        self.c.call = flaky
-        async def read(page, a, *args):
-            return dict(fake(a), shipper="Amazon")
-        run = asyncio.create_task(self.run_live(read, 1))
-        for _ in range(100):
-            if self.pace.next > time.monotonic()+25:
-                break
-            await asyncio.sleep(.01)
-        self.assertEqual(count, 1)
-        self.assertGreater(self.pace.next, time.monotonic()+25)
-        self.pace.next = 0
-        self.assertEqual(len(await asyncio.wait_for(run, 2)), 1)
-        self.assertEqual(count, 2)
+        self.c.call = MagicMock(side_effect=[live.Busy("忙"),call("claim",{"checksShipper":"amazon-exact"}),{"state":"done"}])
+        self.c.probe=MagicMock()
+        async def read(page,a,*args):
+            return dict(fake(a),shipper="Amazon")
+        with patch.object(live,'SERVICE_DELAYS',(.1,)):
+            await asyncio.wait_for(self.run_live(read,1),2)
+        self.c.probe.assert_called_once()
+        self.assertEqual(self.c.call.call_count,3)
+        self.assertEqual(self.pace.interval,.001)
+
+    async def test_wt_server_restart_drains_before_release(self):
+        import worten
+        cli=MagicMock(shop="WT3")
+        q=worten.Queue(cli,False)
+        ops=[]
+        old=q.run
+        def send(endpoint,body):
+            op=body['op']
+            ops.append((op,body['run']))
+            reply=dict(ok=True,shop="WT3")
+            if op=="probe":
+                return dict(reply,protocol=2,delivery_days=5,server_time="2027-01-01 12:00:00")
+            if op=="claim":
+                n=sum(k=='claim' for k,r in ops)
+                if n==2: raise OSError("服务 HTTP 500")
+                return dict(reply,task=dict(id=n,asin="B000000001",attempt=1))
+            if op=="release":
+                if sum(k=='release' for k,r in ops)==1:raise ConnectionResetError()
+                return dict(reply,released=1)
+            return dict(reply,result=dict(updated=1))
+        cli.call.side_effect=send
+        q.probe()
+        async def read(page,a,days,on_ready):
+            on_ready()
+            await asyncio.sleep(.15)
+            return dict(fake(a),_detail=dict(price=12,stock=1,delivery=1))
+        q.read=read
+        j=live.create(self.db,"WT3",dict(cfg,slots=2,rpm=18),2)
+        with patch.object(runner,"Pace",return_value=self.pace),patch.object(live,'SERVICE_DELAYS',(0,0)):
+            await asyncio.wait_for(live.pump(self.db,j,self.ctl,lambda *args:None,Ctx(),q),4)
+        self.assertEqual([k for k,r in ops],["probe","claim","claim","report","probe","release","probe","release","claim","report"])
+        self.assertTrue(all(r==old for k,r in ops[:-2]))
+        self.assertNotEqual(old,q.run)
+        self.assertFalse(q.pending or q.uncertain or self.ctl.stop.is_set())
+        self.assertEqual(self.pace.interval,.001)
+
+    async def test_queue_outage_is_recoverable(self):
+        self.c.call=MagicMock(side_effect=ConnectionRefusedError())
+        self.c.probe=MagicMock(side_effect=ConnectionRefusedError())
+        with patch.object(live,'SERVICE_DELAYS',(0,0)):
+            await self.run_live(None,2)
+        self.assertTrue(self.ctl.stop.is_set())
+        self.assertGreater(self.ctl.queue_restart_at,time.monotonic())
+        self.assertFalse(getattr(self.ctl,'unsafe_restart',False))
+        self.assertEqual(self.c.call.call_count,1)
 
     async def test_connection_error_never_reports_zero(self):
         async def read(*args):
@@ -664,7 +702,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.pace.next, time.monotonic()+175)
         self.assertEqual(self.c.receipts[0]["result"], "error")
 
-    async def test_retry_reduces_claim_rate(self):
+    async def test_report_retry_preserves_claim_rate(self):
         call = self.c.call
         failed = False
         def flaky(op, body):
@@ -677,7 +715,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         async def read(page, a, *args):
             return dict(fake(a), shipper="Amazon")
         await self.run_live(read, 1)
-        self.assertAlmostEqual(self.pace.interval, 60 / 2)
+        self.assertAlmostEqual(self.pace.interval, .001)
         self.assertEqual(len(self.c.receipts), 1)
 
     async def test_pause_keeps_page_until_operator_returns(self):

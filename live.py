@@ -38,6 +38,7 @@ def gear_index(rpm, slots, attributes=False):
 
 RECOVERY_SECONDS = 300
 BACKOFF = (30, 60, 120, 300)
+SERVICE_DELAYS = (5, 10, 20, 30, 60, 90)
 REPORT_RETRIES = (2, 4, 8)
 RESTART_DELAYS = (10, 30, 60)
 
@@ -166,7 +167,7 @@ def connection_failed(exc):
 
 
 def retryable(exc):
-    return not isinstance(getattr(exc, "reason", exc), ssl.SSLError)
+    return not isinstance(getattr(exc, "reason", exc), (ssl.SSLError, PermissionError))
 
 
 class Conflict(Exception):
@@ -459,6 +460,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 stages["guard"] = elapsed
 
     claimed = done = errors = consecutive_503 = claim_failures = 0
+    service_gap = 0
+    retrying_reports = set()
     health = ReadHealth()
     empty_polls = 0
     waiting = False
@@ -485,6 +488,18 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             emit("status", s)
             log(s)
 
+    def service_stop(reason):
+        nonlocal halt
+        if halt or ctl.stop.is_set():
+            return
+        if guard_memory is not None:
+            guard_memory[0] = 0
+        ctl.queue_restart_at = time.monotonic() + (360 if wt or attributes else 150)
+        halt = "业务连接保护 · " + reason
+        ctl.stop.set()
+        log(halt)
+        emit("status",halt)
+
     def backoff(reason):
         if guard_memory is not None:
             guard_memory[0] = 0
@@ -496,7 +511,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
 
     async def lane(i):
         nonlocal claimed, done, errors, consecutive_503, pause_generation, claim_failures
-        nonlocal empty_polls, waiting, drained
+        nonlocal empty_polls, waiting, drained, service_gap
         page = None
         async def close_tab(already_failed=False):
             nonlocal page
@@ -521,7 +536,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 emit("slot", (i, "", "等待领取"))
                 queued = time.monotonic()
                 async with gate:
-                    if drained or (cfg["limit"] and claimed >= cfg["limit"]):
+                    if service_gap or drained or (cfg["limit"] and claimed >= cfg["limit"]):
                         return
                     turn = time.monotonic()
                     stages = {"queue": turn - queued}
@@ -558,7 +573,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         if blocked_at is not None and None not in readers.values():
                             stages["guardWait"] = time.monotonic() - blocked_at
                             blocked_at = None
-                        return can_open()
+                        return not retrying_reports and can_open()
                     if not await pace.enter(ctl, eligible, cancelled=disconnected):
                         await close_tab()
                         return
@@ -590,16 +605,18 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             emit("standby", None)
                             waiting = False
                             empty_polls = 0
-                        if not (isinstance(exc, Busy) or connection_failed(exc)):
-                            stop("领取结果不明，已停止领取，等待业务系统回收可能已派发的任务 · " + runner.short(exc))
+                        if not retryable(exc):
+                            stop("业务连接安全检查失败 · " + runner.short(exc))
                             return
                         claim_failures += 1
                         outstanding.discard(i)
-                        if claim_failures > 3:
-                            stop("领取重试 3 次仍未成功，已停止领取")
-                            return
-                        backoff(f"服务忙或连接未建立 · 领取重试 {claim_failures}/3")
-                        continue
+                        # A CD claim without a response may have committed. There is
+                        # no worker release API: wait out its lease plus a margin.
+                        unknown = not (isinstance(exc, Busy) or connection_failed(exc))
+                        grace = (330 if attributes else 150) if unknown and not wt else 0
+                        service_gap = time.monotonic() + grace
+                        log("领取中断，等待在途回传 · " + runner.short(exc))
+                        return
                     claim_failures = 0
                     stages["claim"] = time.monotonic() - started
                     t = ans["task"]
@@ -801,9 +818,13 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 emit("slot", (i, a, "回传中"))
                 report_start = time.monotonic()
                 try:
-                    ack = await report(client, t, r, deadline, backoff)
+                    def report_wait(reason):
+                        retrying_reports.add(i)
+                        log(f"{a} · {reason} · 暂缓新领取")
+                        emit("status",reason)
+                    ack = await report(client, t, r, deadline, report_wait)
                 except Conflict as e:
-                    backoff("回传冲突")
+                    log("回传冲突，保留原盘点速度")
                     ack = "未写入 · " + runner.short(e)
                     r = dict(r, result="error", outcome="report", label="回传冲突")
                     errors += 1
@@ -812,7 +833,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 except Exception as e:
                     ack = "未确认 · " + runner.short(e)
                     r = dict(r, result="error", outcome="report", label="回传异常")
-                    stop(ack)
+                    if isinstance(e, OSError) and retryable(e):
+                        service_stop(ack)
+                    else:
+                        stop(ack)
                 else:
                     errors = 0
                     if r["outcome"] == "ok" and r["result"] != "ok":
@@ -820,7 +844,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     if (r["outcome"] in ("ok","business")
                             and attempt_generation == speed.generation
                             and not ctl.pause.is_set() and pause_generation == ctl.pause.generation):
-                        speed.success(time.monotonic() - started_read)
+                        speed.success(report_start - started_read)
+                finally:
+                    retrying_reports.discard(i)
+                    pace.notify()
                 finished = time.monotonic()
                 stages["report"] = finished - report_start
                 stages["total"] = finished - started
@@ -872,6 +899,46 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
         await asyncio.gather(
             *(lane(i) for i in range(min(cfg["slots"], cfg["limit"] or cfg["slots"])))
         )
+        if service_gap and not ctl.stop.is_set():
+            # All leases with a known id have finished their report path.
+            # Never release a worker while a sibling lane may still be reading.
+            recovered = False
+            for delay in SERVICE_DELAYS:
+                until = max(service_gap, time.monotonic() + delay)
+                notice = f"业务服务中断 · {max(1,round(until-time.monotonic()))} 秒后核对任务 · 保留盘点速度"
+                log(notice)
+                emit("status", notice)
+                emit("cooldown", (notice, until))
+                while not ctl.stop.is_set() and (ctl.pause.is_set() or time.monotonic() < until):
+                    await asyncio.sleep(.2)
+                if ctl.stop.is_set():
+                    break
+                try:
+                    await asyncio.to_thread(client.probe)
+                    if wt:
+                        count = await asyncio.to_thread(client.reconcile)
+                        log(f"Worten 已核对旧批次 · 退回 {count} 件未完成任务")
+                    recovered = True
+                    break
+                except OSError as exc:
+                    if retryable(exc):
+                        log("业务连接仍不可用 · "+runner.short(exc))
+                        continue
+                    stop("业务连接安全检查失败")
+                    break
+                except Exception as exc:
+                    stop("任务核对未通过 · "+runner.short(exc))
+                    break
+            emit("cooldown", None)
+            if ctl.stop.is_set():
+                break
+            if not recovered or claim_failures >= 5:
+                service_stop("业务服务反复异常，请检查服务后重启")
+                break
+            service_gap = 0
+            emit("status","业务连接和任务已核对，继续原批次")
+            if not disconnected():
+                continue
         if (ctl.stop.is_set() or drained or (cfg["limit"] and claimed >= cfg["limit"])
                 or not disconnected()):
             break
@@ -946,8 +1013,11 @@ async def execute(j, ctl, emit, path=None):
                 await asyncio.to_thread(client.probe)
                 break
             except OSError as exc:
-                if attempt == 3 or not retryable(exc):
+                if not retryable(exc):
                     raise
+                if attempt == 3:
+                    ctl.queue_restart_at = time.monotonic() + 30
+                    return "业务连接保护 · 启动检查未通过，请检查服务后重启"
                 delay = BACKOFF[attempt]
                 notice = f"业务连接检查失败 · {delay} 秒后重试 {attempt+1}/3"
                 db.log(j, notice)
@@ -986,7 +1056,14 @@ async def execute(j, ctl, emit, path=None):
             finally:
                 try:
                     if wt:
-                        await asyncio.to_thread(client.finish)
+                        try:
+                            await asyncio.to_thread(client.finish)
+                        except OSError as exc:
+                            # A lost release acknowledgement must not mask the original
+                            # protection reason or permit restart before lease expiry.
+                            if not retryable(exc) or not getattr(ctl, "queue_restart_at", 0):
+                                raise
+                            db.log(j,"释放未确认，等待业务系统回收旧批次")
                 finally:
                     if ctx is not None and ctx.browser.is_connected():
                         await ctx.close()

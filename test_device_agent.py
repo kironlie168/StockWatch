@@ -116,6 +116,13 @@ class Device(unittest.TestCase):
                 w.pending_version = None
                 a.locked = True
                 self.assertNotEqual(send("restart"), "已执行")
+                w.ctl.queue_restart_at = time.monotonic()+150
+                a.ended("业务连接保护 · 等待服务恢复")
+                self.assertIsNotNone(a.restart_config)
+                self.assertFalse(a.can_restart())
+                a.retry_after = 0
+                self.assertTrue(a.can_restart())
+                a.restart_config = None
                 w.ctl.service_until = time.monotonic()+60
                 a.ended("保护暂停 · ASIN · 连续两次 HTTP 503，已停止访问")
                 self.assertNotEqual(send("restart"), "已执行")
