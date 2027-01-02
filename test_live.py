@@ -913,3 +913,48 @@ class AutomaticRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.probe.call_count,2)
         self.assertEqual(ctx.close.await_count,2)
         client.call.assert_not_called()
+
+    async def test_mixed_read_failures_then_trial_and_limit(self):
+        db = store.History(":memory:")
+        self.addCleanup(db.conn.close)
+        j = live.create(db, "CD1", dict(cfg,slots=1,rpm=18),6)
+        client = Fake()
+        async def read(page,a,*args):
+            if client.claimed < 6:
+                raise lab.ItemIssue("页面未稳定" if client.claimed % 2 else "商品页网络加载失败 · ERR_CONNECTION_RESET")
+            return dict(fake(a),shipper="Amazon")
+        async def session(db,j,cfg,c,emit):
+            return await live.pump(db,j,c,emit,Ctx(),client,read)
+        def emit(k,v):
+            if k == "cooldown" and v and "自动检查" in v[0]:
+                self.events.append((k,v))
+        async def advance(_):
+            self.clock.return_value = self.events[-1][1][1]
+        with (patch.object(live,"session",session),
+              patch.object(runner.Pace,"enter",new=AsyncMock(return_value=True)),
+              patch.object(live,"time",MagicMock(monotonic=self.clock)),
+              patch.object(live.asyncio,"sleep",advance)):
+            msg=await live.supervise(db,j,db.config(j),self.ctl,emit)
+        self.assertEqual(client.claimed,6)
+        self.assertIn("有效回传 1 件",msg)
+        self.assertEqual(len(self.events),1)
+        self.assertIn("页面未稳定",self.events[0][1][0])
+        self.assertIn("B000000001",self.events[0][1][0])
+        self.assertEqual([r["result"] for r in client.receipts],["error"]*5+["ok"])
+
+    async def test_explicit_block_wins_over_read_streak(self):
+        for reason in ("HTTP 429", "登录页", "证书异常", "验证码"):
+            c=runner.Control()
+            db=store.History(":memory:")
+            self.addCleanup(db.conn.close)
+            j=live.create(db,"CD1",dict(cfg,slots=1,rpm=18),8)
+            client=Fake()
+            async def read(*args):
+                if client.claimed==5:
+                    raise lab.Halt(reason)
+                raise lab.ItemIssue("页面未稳定")
+            with patch.object(runner.Pace,"enter",new=AsyncMock(return_value=True)):
+                msg=await live.pump(db,j,c,self.emit,Ctx(),client,read)
+            self.assertTrue(c.unsafe_restart)
+            self.assertIn(reason,msg)
+            self.assertFalse(getattr(c,"queue_restart_at",0))

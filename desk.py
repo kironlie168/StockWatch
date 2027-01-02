@@ -45,7 +45,7 @@ import store, runner, lab
 from store import DATA, OUT, ROOT, now
 
 import updater
-VERSION = "4.5.3"
+VERSION = "4.5.4"
 UPDATES = ROOT / "updates"
 STYLE = """
 QWidget {font: 10pt "Microsoft YaHei UI";color:#162e48;background:#f1f5f9;}
@@ -1369,7 +1369,7 @@ class Window(QMainWindow):
             why, until = self.cooldown
             left = int(until - time.monotonic() + 0.999)
             if left > 0:
-                self.status.setText(f"{why} · 全部通道暂缓领取 · 剩余 {left} 秒")
+                self.status.setText(f"剩余 {left} 秒 · {why} · 全部通道暂缓领取")
             else:
                 self.cooldown = None
                 self.status.setText("退避结束 · 等待平台派发任务")

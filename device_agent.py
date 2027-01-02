@@ -48,7 +48,7 @@ class Agent:
         until = getattr(w.ctl, "service_until", 0)
         queue_until = getattr(w.ctl, "queue_restart_at", 0)
         if (queue_until and w.parameters.get("live") and not self.attention
-                and message.startswith("业务连接保护 · ") and not getattr(w.ctl, "unsafe_restart", False)):
+                and message.startswith(("业务连接保护 · ", "读取保护 · ")) and not getattr(w.ctl, "unsafe_restart", False)):
             self.restart_config = self.remaining()
             self.retry_after = max(self.retry_after, queue_until, until)
         if (w.parameters.get("live") and until and not self.attention

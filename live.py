@@ -504,7 +504,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             emit("status", s)
             log(s)
 
-    def service_stop(reason):
+    def service_stop(reason, prefix="业务连接保护"):
         nonlocal halt
         if halt or ctl.stop.is_set():
             if getattr(ctl, "service_until", 0) or getattr(ctl, "network_outage", False):
@@ -513,25 +513,29 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
         if guard_memory is not None:
             guard_memory[0] = 0
         ctl.queue_restart_at = time.monotonic() + (360 if wt or attributes else 150)
-        halt = "业务连接保护 · " + reason
+        halt = prefix + " · " + reason
         ctl.stop.set()
         log(halt)
         emit("status",halt)
 
-    def network_stop(reason):
+    def network_stop(reason, *, reading=False):
         if not halt and not ctl.stop.is_set():
             ctl.network_outage = True
             ctl.amazon_trial = True
-            service_stop("亚马逊网络中断 · " + reason)
+            if reading:
+                ctl.read_failure = reason
+                service_stop(reason, "读取保护")
+            else:
+                service_stop("亚马逊网络中断 · " + reason)
             ctl.queue_restart_at = max(service_gap, speed.pace.next, time.monotonic() + 60)
 
-    def backoff(reason):
+    def backoff(reason, *, reading=False):
         if guard_memory is not None:
             guard_memory[0] = 0
         speed.fault(reason)
         if speed.faults > len(BACKOFF):
-            if network_streak >= 5:
-                network_stop(reason)
+            if reading or network_streak >= 5:
+                network_stop(reason, reading=reading)
             else:
                 stop("未恢复期间异常达到 5 次，停止领取并等待人工检查")
         else:
@@ -827,6 +831,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 ctl.network_streak = network_streak
                 if read_failed:
                     ctl.healthy_since = None
+                    if not r.get("operatorIssue"):
+                        cause = str(r.get("note") or "商品页读取失败").removeprefix("Python 读取异常 · ")
+                        category = "网络" if network_failed else "页面读取"
+                        r["readDiagnostic"] = f"{category} · {cause[:150]}"
                 if not handled_503:
                     if read_failed and r.get("operatorIssue"):
                         if not ctl.stop.is_set():
@@ -834,13 +842,15 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                     else:
                         now = time.monotonic()
                         action = health.record(read_failed, now)
-                        if action == "stop":
-                            if network_streak >= 5:
-                                network_stop("连续商品页加载失败")
+                        if action in ("stop", "backoff"):
+                            reason = f"连续 {health.streak} 件读取异常 · {a} · {r['readDiagnostic']}"
+                            if action == "stop":
+                                if network_streak >= 5:
+                                    network_stop("连续商品页加载失败 · " + reason)
+                                else:
+                                    network_stop(reason, reading=True)
                             else:
-                                stop("连续 5 件读取异常，停止领取并等待人工检查")
-                        elif action == "backoff":
-                            backoff("连续多件读取异常")
+                                backoff(reason, reading=True)
                         elif action == "reduce":
                             speed.interrupt()
                             speed.recovering = True
@@ -1182,6 +1192,7 @@ async def supervise(db, j, cfg, ctl, emit):
         cycle.stop = DrainStop(ctl.stop)
         cycle.healthy_since = None
         cycle.network_outage = False
+        cycle.read_failure = ""
         cycle.service_until = cycle.queue_restart_at = 0
         try:
             msg = await session(db, j, cfg, cycle, emit)
@@ -1191,7 +1202,7 @@ async def supervise(db, j, cfg, ctl, emit):
             ctl.service_until = cycle.service_until
             ctl.queue_restart_at = cycle.queue_restart_at
         amazon = cycle.service_until and msg.startswith("保护暂停 · ")
-        service = cycle.queue_restart_at and msg.startswith("业务连接保护 · ")
+        service = cycle.queue_restart_at and msg.startswith(("业务连接保护 · ", "读取保护 · "))
         if (ctl.unsafe_restart or not (amazon or service)
                 or cfg["limit"] and ctl.claimed >= cfg["limit"]):
             return msg
@@ -1205,7 +1216,11 @@ async def supervise(db, j, cfg, ctl, emit):
         until = max(cycle.service_until, cycle.queue_restart_at, time.monotonic() + delay)
         cycle.auto_attempt += 1
         label = "亚马逊 503" if amazon else "亚马逊网络" if cycle.network_outage else "业务连接"
+        if cycle.read_failure:
+            label = "读取"
         notice = f"{label}保护 · 等待自动检查 {cycle.auto_attempt}/{AUTO_ATTEMPTS}"
+        if cycle.network_outage:
+            notice += " · " + msg.partition(" · ")[2].split(" · 领取 ")[0][:76]
         db.log(j, msg)
         db.log(j, notice)
         emit("log", notice)

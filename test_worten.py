@@ -85,3 +85,24 @@ class TestWorten(unittest.IsolatedAsyncioTestCase):
                     await worten.locate(p)
             finally:
                 await browser.close()
+
+    async def test_diagnostic_preserves_retry_protocol(self):
+        for attr in (True,False):
+            client=Mock(shop="WT3")
+            q=worten.Queue(client,attr)
+            q.pending.add("1")
+            result=dict(ok=0,failed=1,rejected=0) if attr else dict(failed=1)
+            client.call.return_value=dict(shop="WT3",ok=True,result=result)
+            reason="网络 · 商品页网络加载失败 · ERR_CONNECTION_RESET"
+            row=dict(asin=asin,result="error",readDiagnostic=reason)
+            await q.report(dict(id=1,asin=asin,attempt=1,lease="abc"),row,time.monotonic()+300,None)
+            item=client.call.call_args.args[1]["item"]
+            self.assertFalse(item["ok"])
+            self.assertFalse(item.get("missingPurchase") or item.get("missingPage"))
+            self.assertEqual(item["readDiagnostic"],reason)
+            self.assertEqual(row["note"],reason)
+            if attr:
+                self.assertEqual(item["note"],"页面打不开（网络或超时）")
+                self.assertEqual(item["readTrace"],["-"])
+            else:
+                self.assertIn("ERR_CONNECTION_RESET",item["note"])

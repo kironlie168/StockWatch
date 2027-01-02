@@ -235,6 +235,8 @@ class Queue:
             issue = lab.classify_page_error(exc)
             if page.is_closed() or isinstance(issue, lab.Halt):
                 raise issue
+            if isinstance(issue, lab.ItemIssue):
+                raise issue from exc
             raise lab.ItemIssue("页面打不开（网络或超时）") from exc
         status = res.status if res else 0
         await guard(page, status, res.headers if res else {})
@@ -295,6 +297,12 @@ class Queue:
                 return "保护中，任务结束时退回"
             detail = {"note":"页面打不开（网络或超时）"}
         item = self.rules.receipt(task,detail,trace) if self.attributes else self.rules.receipt(task,detail)
+        # WT attribute retries require the exact legacy note and readTrace.
+        diagnostic = row.get("readDiagnostic") if row.get("result") == "error" else None
+        if diagnostic and not item["ok"]:
+            item["readDiagnostic"] = diagnostic
+            if not self.attributes:
+                item["note"] = "星桥读取异常 · " + diagnostic
         for delay in (0,2,4,8,15,30,60):
             if time.monotonic()+delay+40>=deadline:
                 raise TimeoutError("Worten 回传超时")
@@ -323,7 +331,7 @@ class Queue:
             label = "任务已撤回" if result.get("skipped") else "已记录未达标" if failed else "已盘点"
         self.pending.discard(str(task["id"]))
         transient = row["result"] == "error"
-        row["note"] = item.get("note") or row.get("note","")
+        row["note"] = diagnostic or item.get("note") or row.get("note","")
         if result.get("skipped"):
             row["outcome"] = "report"
         elif transient:
