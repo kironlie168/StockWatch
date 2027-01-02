@@ -1,5 +1,6 @@
 """Authenticated CD queue client. Local history never stores bearer tokens or leases."""
 
+import copy
 import asyncio, hashlib, json, os, re, secrets, socket, ssl, time, urllib.request, urllib.error
 from pathlib import Path
 import lab, runner, store, routes, worten
@@ -393,7 +394,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
 
     def recovery_point():
         if guard_memory is not None:
-            guard_memory[0] = int(not outstanding and not cfg["limit"] and not speed.recovering
+            guard_memory[0] = int(not getattr(ctl, "auto_attempt", 0) and not outstanding and not cfg["limit"] and not speed.recovering
                                   and not speed.faults and not ctl.stop.is_set() and not ctl.pause.is_set())
     provisional = set()
 
@@ -459,10 +460,15 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             else:
                 stages["guard"] = elapsed
 
-    claimed = done = errors = consecutive_503 = claim_failures = 0
+    resuming = bool(getattr(ctl, "auto_attempt", 0))
+    claimed = getattr(ctl, "claimed", 0) if resuming else 0
+    done = getattr(ctl, "reported", 0) if resuming else 0
+    network_streak = getattr(ctl, "network_streak", 0) if resuming else 0
+    errors = consecutive_503 = claim_failures = 0
     service_gap = 0
     retrying_reports = set()
-    health = ReadHealth()
+    health = ctl.health if resuming and hasattr(ctl, "health") else ReadHealth()
+    ctl.health = health
     empty_polls = 0
     waiting = False
     drained = False
@@ -472,13 +478,23 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
         db.log(j, s)
         emit("log", s)
 
-    speed = AdaptiveRate(cfg, log)
+    speed = ctl.adaptive if resuming and hasattr(ctl, "adaptive") else AdaptiveRate(cfg, log)
+    ctl.adaptive = speed
+    if resuming:
+        speed.log = log
+        speed.interrupt()
+        if getattr(ctl, "amazon_trial", False):
+            speed.recovering = True
+            speed.change(min(6, speed.rate), "亚马逊连接恢复后单路试运行", time.monotonic())
+            log(f"单路试运行 · {speed.rate} 件/分 · 连续正常 5 分钟后逐步提速")
+        else:
+            log("业务检查通过 · 保留原调速状态")
     pace = speed.pace
     pause_generation = ctl.pause.generation
 
     def stop(s):
         nonlocal halt
-        if '连续两次 HTTP 503' not in s:
+        if '连续两次 HTTP 503' not in s or not getattr(ctl, 'service_until', 0):
             ctl.unsafe_restart = True
         if guard_memory is not None:
             guard_memory[0] = 0
@@ -491,6 +507,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
     def service_stop(reason):
         nonlocal halt
         if halt or ctl.stop.is_set():
+            if getattr(ctl, "service_until", 0) or getattr(ctl, "network_outage", False):
+                ctl.queue_restart_at = time.monotonic() + (360 if wt or attributes else 150)
             return
         if guard_memory is not None:
             guard_memory[0] = 0
@@ -500,17 +518,27 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
         log(halt)
         emit("status",halt)
 
+    def network_stop(reason):
+        if not halt and not ctl.stop.is_set():
+            ctl.network_outage = True
+            ctl.amazon_trial = True
+            service_stop("亚马逊网络中断 · " + reason)
+            ctl.queue_restart_at = max(service_gap, speed.pace.next, time.monotonic() + 60)
+
     def backoff(reason):
         if guard_memory is not None:
             guard_memory[0] = 0
         speed.fault(reason)
         if speed.faults > len(BACKOFF):
-            stop("未恢复期间异常达到 5 次，停止领取并等待人工检查")
+            if network_streak >= 5:
+                network_stop(reason)
+            else:
+                stop("未恢复期间异常达到 5 次，停止领取并等待人工检查")
         else:
             emit("cooldown", (reason, pace.next))
 
     async def lane(i):
-        nonlocal claimed, done, errors, consecutive_503, pause_generation, claim_failures
+        nonlocal claimed, done, errors, consecutive_503, pause_generation, claim_failures, network_streak
         nonlocal empty_polls, waiting, drained, service_gap
         page = None
         async def close_tab(already_failed=False):
@@ -667,7 +695,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 )
                 deadline = started + t["seconds"] - 4
                 started_read = started
-                retried_503 = handled_503 = False
+                retried_503 = handled_503 = network_failed = False
                 attention = False
                 try:
                     tab_start = time.monotonic()
@@ -689,10 +717,12 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             break
                         except lab.ServiceUnavailable as exc:
                             consecutive_503 += 1
-                            if consecutive_503 >= 2 or retried_503:
+                            if consecutive_503 >= 2 or retried_503 or getattr(ctl, "amazon_trial", False):
                                 handled_503 = True
-                                ctl.service_until = max(pace.next, time.monotonic() + max(300, exc.delay))
-                                raise lab.Halt("连续两次 HTTP 503，已停止访问") from exc
+                                ctl.service_until = max(getattr(ctl, "service_until", 0), pace.next,
+                                                        time.monotonic() + max(300, exc.delay))
+                                ctl.amazon_trial = True
+                                raise lab.Halt("连续两次 HTTP 503 或试运行再遇 503，已停止访问") from exc
                             retried_503 = True
                             speed.interrupt()
                             speed.recovering = True
@@ -760,6 +790,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         raise lab.ItemIssue("商品编号不匹配")
                 except Exception as exc:
                     issue = lab.classify_page_error(exc)
+                    network_failed = network_error(issue)
                     reason = runner.short(issue)
                     if await lost_browser(exc):
                         reason = "Chrome 断开，未完成读取，交由业务系统安排重试"
@@ -792,6 +823,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         note="Python 读取异常 · " + reason,
                     )
                 read_failed = r["result"] == "error"
+                network_streak = network_streak + 1 if network_failed else 0
+                ctl.network_streak = network_streak
+                if read_failed:
+                    ctl.healthy_since = None
                 if not handled_503:
                     if read_failed and r.get("operatorIssue"):
                         if not ctl.stop.is_set():
@@ -800,7 +835,10 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         now = time.monotonic()
                         action = health.record(read_failed, now)
                         if action == "stop":
-                            stop("连续 5 件读取异常，停止领取并等待人工检查")
+                            if network_streak >= 5:
+                                network_stop("连续商品页加载失败")
+                            else:
+                                stop("连续 5 件读取异常，停止领取并等待人工检查")
                         elif action == "backoff":
                             backoff("连续多件读取异常")
                         elif action == "reduce":
@@ -845,6 +883,8 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                             and attempt_generation == speed.generation
                             and not ctl.pause.is_set() and pause_generation == ctl.pause.generation):
                         speed.success(report_start - started_read)
+                        if getattr(ctl, "auto_attempt", 0) and not ctl.stop.is_set():
+                            confirm_recovery(ctl, speed, time.monotonic(), log)
                 finally:
                     retrying_reports.discard(i)
                     pace.notify()
@@ -871,6 +911,7 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                         (j, key, "{}", store.dump(r)),
                     )
                 done += int(r["result"] != "error")
+                ctl.reported = done
                 emit("row", (key, r))
                 outstanding.discard(i)
                 if r["result"] != "error":
@@ -973,6 +1014,9 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
                 if disconnected():
                     raise ConnectionError("Chrome 再次断开")
             except Exception as exc:
+                if isinstance(exc, lab.TransportFailure):
+                    network_stop(str(exc))
+                    break
                 if (isinstance(exc, (Pairing, Conflict, ValueError, RuntimeError))
                         or isinstance(exc, lab.Halt) and not isinstance(exc, lab.TransportFailure)
                         or not retryable(exc)):
@@ -985,9 +1029,196 @@ async def pump(db, j, ctl, emit, ctx, client, read=lab.one, *, restart=None):
             break
         if ctl.stop.is_set():
             break
+    if halt and service_gap:
+        ctl.queue_restart_at = max(getattr(ctl, "queue_restart_at", 0), service_gap)
     return (
         halt or ("已停止" if ctl.stop.is_set() else "本轮结束")
     ) + f" · 领取 {claimed} 件 · 有效回传 {done} 件"
+
+
+AUTO_ATTEMPTS = 3
+
+
+def network_error(issue):
+    if isinstance(issue, lab.TransportFailure):
+        return True
+    if not isinstance(issue, lab.ItemIssue):
+        return False
+    if issue.__cause__ is not None:
+        cause = lab.classify_page_error(issue.__cause__)
+        if isinstance(cause, lab.Halt):
+            return False
+        if "net::" in str(issue.__cause__):
+            issue = cause
+    return (str(issue).startswith(("商品页未响应", "商品页无响应", "商品页加载超时",
+                                   "商品页加载或读取超时", "页面打不开（网络或超时）"))
+            or bool(re.fullmatch(r"商品页网络加载失败 · ERR_(?:INTERNET_DISCONNECTED|"
+                                 r"CONNECTION_(?:CLOSED|RESET|ABORTED|TIMED_OUT|FAILED)|"
+                                 r"NAME_NOT_RESOLVED|NETWORK_CHANGED|TIMED_OUT|ADDRESS_UNREACHABLE|"
+                                 r"EMPTY_RESPONSE|DNS_TIMED_OUT)", str(issue)))
+            or bool(re.fullmatch(r"(?:商品页临时加载失败 · )?HTTP (?:408|500|502|504)(?: · 页面加载不完整)?", str(issue))))
+
+
+class DrainStop:
+    """End one browser session without consuming a concurrent operator stop."""
+    def __init__(self, operator):
+        self.operator = operator
+        self.draining = False
+
+    def set(self):
+        self.draining = True
+
+    def is_set(self):
+        return self.draining or self.operator.is_set()
+
+    def wait(self, seconds):
+        return self.draining or self.operator.wait(seconds)
+
+
+def confirm_recovery(ctl, speed, now, log):
+    if (ctl.healthy_since is None or ctl.healthy_generation != speed.generation
+            or now - ctl.last_good > speed.pace.interval + 75):
+        ctl.healthy_since = now
+        ctl.healthy_generation = speed.generation
+    ctl.last_good = now
+    if now - ctl.healthy_since >= RECOVERY_SECONDS:
+        ctl.auto_attempt = 0
+        ctl.amazon_trial = False
+        log("连续正常回传 5 分钟 · 已恢复自动检查次数")
+
+
+async def session(db, j, cfg, ctl, emit):
+    client = Client(cfg["shop"])
+    wt = cfg["shop"]=="WT3"
+    if wt:
+        client = worten.Queue(client, bool(cfg.get("attributes")))
+    elif cfg.get("attributes"):
+        client = enrichment.Queue(client)
+    for attempt in range(4):
+        while ctl.pause.is_set() and not ctl.stop.is_set():
+            await asyncio.sleep(.25)
+        if ctl.stop.is_set():
+            return "已停止 · 已取消检查"
+        try:
+            await asyncio.to_thread(client.probe)
+            break
+        except OSError as exc:
+            if not retryable(exc):
+                raise
+            if attempt == 3 or getattr(ctl, "auto_attempt", 0):
+                ctl.queue_restart_at = time.monotonic() + 30
+                return "业务连接保护 · 启动检查未通过，请检查服务后重启"
+            delay = BACKOFF[attempt]
+            notice = f"业务连接检查失败 · {delay} 秒后重试 {attempt+1}/3"
+            db.log(j, notice)
+            emit("status", notice)
+            if await asyncio.to_thread(ctl.stop.wait, delay):
+                return "已停止"
+    tmp = store.ROOT / "runtime"
+    tmp.mkdir(exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
+    async with lab.async_playwright() as pw:
+        ctx = None
+
+        async def open_session(recheck=True):
+            nonlocal ctx
+            if ctx is not None:
+                if ctx.browser.is_connected():
+                    await asyncio.wait_for(ctx.close(), 15)
+                ctx = None
+            if recheck:
+                await asyncio.to_thread(client.probe)
+                if ctl.stop.is_set():
+                    return None
+            ctx = await lab.launch(pw, persistent=True, **({"locale":"es-ES"} if wt else {}))
+            if ctl.stop.is_set():
+                return None
+            first = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            try:
+                postal = await asyncio.wait_for(worten.locate(first) if wt else lab.locate(first), 70)
+            except (lab.PageError, lab.ItemIssue, lab.TransportFailure) as exc:
+                issue = lab.classify_page_error(exc)
+                if network_error(issue) and not isinstance(exc, lab.PageTimeout):
+                    raise lab.TransportFailure("亚马逊首页网络连接失败") from exc
+                raise issue
+            await first.goto("about:blank")
+            region = "Amazon.es · Portugal" if wt else "Amazon.fr · 93120"
+            emit("log", f"盘点 Chrome · {region} {postal} · 卖家精灵{lab.seller_status()} · {NAME}")
+            return ctx
+
+        try:
+            try:
+                await open_session(recheck=False)
+            except lab.TransportFailure as exc:
+                ctl.network_outage = ctl.amazon_trial = True
+                ctl.queue_restart_at = time.monotonic() + 60
+                return "业务连接保护 · " + str(exc)
+            if ctl.stop.is_set():
+                return "已停止 · 已取消自动检查"
+            msg = await pump(db, j, ctl, emit, ctx, client, restart=open_session)
+        finally:
+            try:
+                if wt:
+                    try:
+                        await asyncio.to_thread(client.finish)
+                    except OSError as exc:
+                        # A lost release acknowledgement must not mask the original
+                        # protection reason or permit restart before lease expiry.
+                        if not retryable(exc) or not getattr(ctl, "queue_restart_at", 0):
+                            raise
+                        ctl.queue_restart_at = max(ctl.queue_restart_at, time.monotonic() + 360)
+                        db.log(j,"释放未确认，等待业务系统回收旧批次")
+            finally:
+                if ctx is not None and ctx.browser.is_connected():
+                    await ctx.close()
+    return msg
+
+
+async def supervise(db, j, cfg, ctl, emit):
+    # Keep one batch, claim budget and adaptive controller across all attempts.
+    cycle = copy.copy(ctl)
+    cycle.auto_attempt = 0
+    while True:
+        cycle.stop = DrainStop(ctl.stop)
+        cycle.healthy_since = None
+        cycle.network_outage = False
+        cycle.service_until = cycle.queue_restart_at = 0
+        try:
+            msg = await session(db, j, cfg, cycle, emit)
+        finally:
+            ctl.claimed = getattr(cycle, "claimed", 0)
+            ctl.unsafe_restart = getattr(cycle, "unsafe_restart", False)
+            ctl.service_until = cycle.service_until
+            ctl.queue_restart_at = cycle.queue_restart_at
+        amazon = cycle.service_until and msg.startswith("保护暂停 · ")
+        service = cycle.queue_restart_at and msg.startswith("业务连接保护 · ")
+        if (ctl.unsafe_restart or not (amazon or service)
+                or cfg["limit"] and ctl.claimed >= cfg["limit"]):
+            return msg
+        if ctl.stop.is_set():
+            return "已停止 · 已取消自动检查"
+        if cycle.auto_attempt >= AUTO_ATTEMPTS:
+            return msg.replace(" · ", " · 自动恢复 3 次未稳定，请人工检查 · ", 1)
+        if getattr(ctl, "guard_memory", None) is not None:
+            ctl.guard_memory[0] = 0
+        delay = (300 if amazon else 60 if cycle.network_outage else 30) * (2 ** cycle.auto_attempt)
+        until = max(cycle.service_until, cycle.queue_restart_at, time.monotonic() + delay)
+        cycle.auto_attempt += 1
+        label = "亚马逊 503" if amazon else "亚马逊网络" if cycle.network_outage else "业务连接"
+        notice = f"{label}保护 · 等待自动检查 {cycle.auto_attempt}/{AUTO_ATTEMPTS}"
+        db.log(j, msg)
+        db.log(j, notice)
+        emit("log", notice)
+        emit("standby", None)
+        emit("cooldown", (notice, until))
+        try:
+            while not ctl.stop.is_set() and (ctl.pause.is_set() or time.monotonic() < until):
+                await asyncio.sleep(.25)
+        finally:
+            emit("cooldown", None)
+        if ctl.stop.is_set():
+            return "已停止 · 已取消自动检查"
+        emit("status", "自动检查 · 重新核验业务连接与配送地区")
 
 
 async def execute(j, ctl, emit, path=None):
@@ -1000,73 +1231,7 @@ async def execute(j, ctl, emit, path=None):
             or not 1 <= cfg["rpm"] <= MAX_RPM
         ):
             raise ValueError(f"正式盘点上限 6 路、{MAX_RPM} 件/分")
-        client = Client(cfg["shop"])
-        wt = cfg["shop"]=="WT3"
-        if wt:
-            client = worten.Queue(client, bool(cfg.get("attributes")))
-        elif cfg.get("attributes"):
-            client = enrichment.Queue(client)
-        for attempt in range(4):
-            if ctl.stop.is_set():
-                return "已停止"
-            try:
-                await asyncio.to_thread(client.probe)
-                break
-            except OSError as exc:
-                if not retryable(exc):
-                    raise
-                if attempt == 3:
-                    ctl.queue_restart_at = time.monotonic() + 30
-                    return "业务连接保护 · 启动检查未通过，请检查服务后重启"
-                delay = BACKOFF[attempt]
-                notice = f"业务连接检查失败 · {delay} 秒后重试 {attempt+1}/3"
-                db.log(j, notice)
-                emit("status", notice)
-                if await asyncio.to_thread(ctl.stop.wait, delay):
-                    return "已停止"
-        tmp = store.ROOT / "runtime"
-        tmp.mkdir(exist_ok=True)
-        os.environ["TEMP"] = os.environ["TMP"] = str(tmp)
-        async with lab.async_playwright() as pw:
-            ctx = None
-
-            async def open_session(recheck=True):
-                nonlocal ctx
-                if ctx is not None:
-                    if ctx.browser.is_connected():
-                        await asyncio.wait_for(ctx.close(), 15)
-                    ctx = None
-                if recheck:
-                    await asyncio.to_thread(client.probe)
-                    if ctl.stop.is_set():
-                        return None
-                ctx = await lab.launch(pw, persistent=True, **({"locale":"es-ES"} if wt else {}))
-                if ctl.stop.is_set():
-                    return None
-                first = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                postal = await asyncio.wait_for(worten.locate(first) if wt else lab.locate(first), 70)
-                await first.goto("about:blank")
-                region = "Amazon.es · Portugal" if wt else "Amazon.fr · 93120"
-                emit("log", f"盘点 Chrome · {region} {postal} · 卖家精灵{lab.seller_status()} · {NAME}")
-                return ctx
-
-            try:
-                await open_session(recheck=False)
-                msg = await pump(db, j, ctl, emit, ctx, client, restart=open_session)
-            finally:
-                try:
-                    if wt:
-                        try:
-                            await asyncio.to_thread(client.finish)
-                        except OSError as exc:
-                            # A lost release acknowledgement must not mask the original
-                            # protection reason or permit restart before lease expiry.
-                            if not retryable(exc) or not getattr(ctl, "queue_restart_at", 0):
-                                raise
-                            db.log(j,"释放未确认，等待业务系统回收旧批次")
-                finally:
-                    if ctx is not None and ctx.browser.is_connected():
-                        await ctx.close()
+        msg = await supervise(db, j, cfg, ctl, emit)
     except Exception as e:
         msg = "未继续领取 · " + runner.short(e)
     finally:

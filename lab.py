@@ -235,6 +235,8 @@ async def navigate(p, url, *, early=None):
                     raise Halt("页面跳转未完成")
                 return next_doc
     except (TimeoutError, PageTimeout) as exc:
+        if url == BASE + "/" and res is None and responses.empty():
+            raise TransportFailure("亚马逊首页无响应") from exc
         if early and res is None and responses.empty():
             raise ItemIssue("商品页未响应，读取超时") from exc
         if early and res and res.status == 200:

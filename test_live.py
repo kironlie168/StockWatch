@@ -779,3 +779,137 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         rows = await self.run_live(read)
         self.assertEqual(len(rows), 1)
         self.assertEqual(len(self.c.receipts), 1)
+
+
+class AutomaticRecovery(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.ctl = runner.Control()
+        self.db = MagicMock()
+        self.events = []
+        self.clock = MagicMock(return_value=1000)
+        self.waits = []
+        self.emit = lambda k, v: self.events.append((k, v))
+
+    async def simulate(self, session, limit=0):
+        async def advance(_):
+            until = self.events[-1][1][1]
+            self.waits.append(until - self.clock())
+            self.clock.return_value = until
+        with (patch.object(live, "session", session),
+              patch.object(live, "time", MagicMock(monotonic=self.clock)),
+              patch.object(live.asyncio, "sleep", advance)):
+            return await live.supervise(self.db, 5, dict(limit=limit,shop="CD1"), self.ctl, self.emit)
+
+    async def test_backoff_ceiling(self):
+        async def failed(db, j, cfg, c, emit):
+            c.service_until = self.clock() + 310
+            c.stop.set()
+            return "保护暂停 · 连续两次 HTTP 503"
+        self.assertIn("人工检查", await self.simulate(failed))
+        self.assertEqual(self.waits, [310, 600, 1200])
+        self.assertFalse(self.ctl.stop.is_set())
+
+    async def test_queue_and_network(self):
+        async def offline(db, j, cfg, c, emit):
+            if c.auto_attempt == 2:
+                self.assertEqual(c.claimed, 2)
+                self.assertFalse(c.stop.is_set())
+                return "完成"
+            c.claimed = c.auto_attempt + 1
+            c.network_outage = bool(c.auto_attempt)
+            c.queue_restart_at = self.clock() + (60 if c.network_outage else 360)
+            c.stop.set()
+            return "业务连接保护 · 断开"
+        self.assertEqual(await self.simulate(offline, 3), "完成")
+        self.assertEqual(self.waits, [360, 120])
+        self.assertEqual(self.ctl.claimed, 2)
+
+    async def test_budget_unsafe_and_stop(self):
+        async def offline(db, j, cfg, c, emit):
+            c.claimed = 1
+            c.queue_restart_at = self.clock() + 30
+            c.stop.set()
+            return "业务连接保护 · 断开"
+        await self.simulate(offline, 1)
+        self.ctl.unsafe_restart = True
+        await self.simulate(offline)
+        self.assertFalse(self.waits)
+        self.ctl.unsafe_restart = False
+        self.emit = lambda k, v: self.ctl.stop.set() if k == "cooldown" else None
+        self.assertIn("已取消", await self.simulate(offline))
+        self.assertFalse(self.waits)
+
+    def test_network_whitelist(self):
+        for code in ("CONNECTION_RESET", "INTERNET_DISCONNECTED", "NAME_NOT_RESOLVED", "NETWORK_CHANGED"):
+            self.assertTrue(live.network_error(lab.classify_page_error(lab.PageError("net::ERR_"+code))))
+        for code in ("CERT_DATE_INVALID", "BLOCKED_BY_CLIENT", "PROXY_CONNECTION_FAILED", "UNKNOWN"):
+            self.assertFalse(live.network_error(lab.classify_page_error(lab.PageError("net::ERR_"+code))))
+        for issue in (lab.Halt("登录"), lab.Halt("HTTP 429"), lab.ItemIssue("地址变化")):
+            self.assertFalse(live.network_error(issue))
+
+    def test_five_healthy_minutes(self):
+        c = self.ctl
+        c.auto_attempt, c.amazon_trial, c.healthy_since = 2, True, None
+        speed = live.AdaptiveRate(dict(rpm=6,slots=2),self.db.log)
+        for t in range(0,300,60):
+            live.confirm_recovery(c,speed,t,self.db.log)
+        self.assertEqual(c.auto_attempt,2)
+        speed.interrupt()
+        for t in range(300,600,60):
+            live.confirm_recovery(c,speed,t,self.db.log)
+        self.assertEqual(c.auto_attempt,2)
+        live.confirm_recovery(c,speed,600,self.db.log)
+        self.assertEqual(c.auto_attempt,0)
+        self.assertFalse(c.amazon_trial)
+
+    async def test_trial_keeps_budget_and_reprotects(self):
+        c = self.ctl
+        c.auto_attempt, c.amazon_trial, c.claimed = 1, True, 2
+        db = store.History(":memory:")
+        self.addCleanup(db.conn.close)
+        j = live.create(db,"CD1",dict(cfg,slots=3,rpm=22),3)
+        client = Fake()
+        read = AsyncMock(side_effect=lab.ServiceUnavailable())
+        with patch.object(runner.Pace, "enter", new=AsyncMock(return_value=True)):
+            result = await asyncio.wait_for(live.pump(db,j,c,self.emit,Ctx(),client,read),4)
+        self.assertIn("503",result)
+        self.assertEqual((client.claimed, c.claimed, read.await_count), (1,3,1))
+        self.assertTrue(c.adaptive.recovering)
+        self.assertLessEqual(c.adaptive.rate,6)
+        self.assertEqual(client.receipts[0]["result"], "error")
+
+    async def test_network_streak(self):
+        db = store.History(":memory:")
+        self.addCleanup(db.conn.close)
+        j = live.create(db,"CD1",dict(cfg,slots=1,rpm=18),9)
+        client = Fake()
+        pace = runner.Pace(6)
+        pace.interval = .001
+        def emit(k,v):
+            if k in ("row","cooldown"):
+                pace.next = 0
+        read = AsyncMock(side_effect=lab.ItemIssue("商品页无响应"))
+        with patch.object(pace,"enter",new=AsyncMock(return_value=True)), patch.object(runner,"Pace",return_value=pace):
+            msg = await asyncio.wait_for(live.pump(db,j,self.ctl,emit,Ctx(),client,read),4)
+        self.assertIn("网络中断",msg)
+        self.assertEqual(client.claimed,5)
+        self.assertTrue(self.ctl.network_outage)
+        self.assertTrue(all(r["result"]=="error" for r in client.receipts))
+
+    async def test_recheck_home_before_any_claim(self):
+        client = MagicMock()
+        ctx = MagicMock()
+        ctx.close = AsyncMock()
+        ctx.pages = [AsyncMock()]
+        with (patch.object(live, "Client", return_value=client),
+              patch.object(lab,"async_playwright",return_value=MagicMock()),
+              patch.object(lab,"launch",new=AsyncMock(return_value=ctx)),
+              patch.object(lab,"locate",new=AsyncMock(side_effect=[
+                  lab.PageError("net::ERR_INTERNET_DISCONNECTED"),lab.Halt("验证页")])),
+              patch.dict(live.os.environ)):
+            with self.assertRaisesRegex(lab.Halt,"验证页"):
+                await self.simulate(live.session)
+        self.assertEqual(self.waits,[60])
+        self.assertEqual(client.probe.call_count,2)
+        self.assertEqual(ctx.close.await_count,2)
+        client.call.assert_not_called()

@@ -62,7 +62,22 @@ async def stable_destination(page, seconds):
 
 async def locate(page):
     async def home():
-        res = await page.goto(SITE + "/", wait_until="domcontentloaded", timeout=22000)
+        responded = False
+        def document(response):
+            nonlocal responded
+            if response.request.is_navigation_request() and response.frame == page.main_frame:
+                responded = True
+        page.on("response", document)
+        try:
+            res = await page.goto(SITE + "/", wait_until="domcontentloaded", timeout=22000)
+        except lab.PageError as exc:
+            if responded:
+                raise lab.Halt("首页响应未能核验，请检查西班牙站") from exc
+            if isinstance(exc, lab.PageTimeout):
+                raise lab.TransportFailure("西班牙站首页无响应") from exc
+            raise
+        finally:
+            page.remove_listener("response", document)
         await guard(page, res.status if res else 0, res.headers if res else {})
     await home()
     if await stable_destination(page, 2):
